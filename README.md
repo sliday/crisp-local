@@ -148,9 +148,10 @@ Also includes training kits for custom **Accent LoRAs** (`tools/training/accent-
 - **Consent-first Meet extension (`extension/`):** Captures only real Google Meet WebRTC receivers (authorized via install-specific ECDSA P-256 proofs and strict room/nonce bindings) plus your optional local mic track — never system alerts or other browser tabs.
 - **Local post-call pipeline (`lib/pipeline.mjs`):**
   1. Durable chunked upload to `127.0.0.1:47832` (Bearer HMAC pairing via native messaging, `0600` files).
-  2. Local Parakeet ASR (`asr/transcribe`) and conservative acoustic speaker clustering (`speakers/`).
-  3. Local Ollama coaching review (`review/process`) anchored verbatim to transcript timestamps.
-  4. Self-contained offline HTML review player (`player.html`) with strict CSP, inline search, and clickable audio playback.
+  2. Selectable local ASR (**Parakeet TDT v3 CoreML** or **Whisper `whisper-cli`** `.bin` models) and conservative acoustic speaker clustering (`speakers/`).
+  3. Optional local **Ollama transcript cleanup** (`lib/cleanup.mjs`) with selectable installed models and editable prompt/glossary — stores refined `cleanText` alongside immutable verbatim ASR (`text`).
+  4. Local Ollama coaching review (`review/process`) anchored verbatim to original ASR timestamps.
+  5. Self-contained offline HTML review player (`player.html`) with strict CSP, **`Cleaned | Original`** transcript toggle, inline search, and clickable audio playback.
 - **Isolated offline `gbrain` archive (`review/brain.mjs`):**
   - Toggle **Auto-ingest to gbrain** directly from `Crisp.app` or the extension's **Recordings** control panel.
   - Writes transcripts, reviews, and SHA-256-verified original audio into a dedicated local PGLite store at `~/Library/Application Support/Crisp Private Brain` (`--db-only --no-embedding`).
@@ -162,10 +163,12 @@ Also includes training kits for custom **Accent LoRAs** (`tools/training/accent-
 
 ```bash
 ./bin/crisp doctor                        # Check local dependencies
+./bin/crisp models                        # List installed Parakeet, Whisper & local Ollama models
 ./bin/crisp list                          # List recordings & status
-./bin/crisp play [ID]                     # Open local HTML review player
+./bin/crisp play [ID]                     # Open local HTML review player (Cleaned | Original toggle)
 ./bin/crisp how [ID]                      # Print local coaching report
-./bin/crisp settings --auto-ingest on     # Toggle automatic private gbrain ingest
+./bin/crisp clean ID --model gemma4:e4b-mlx # Re-clean a transcript with a local Ollama model
+./bin/crisp settings --auto-ingest on --asr parakeet --cleanup-model gemma4:e4b-mlx
 ./bin/crisp ingest-all                    # Ingest all reviewed recordings into private gbrain
 ./bin/crisp voices list                   # Manage consented voice profiles
 ./bin/crisp import --title NAME --transcript FILE --audio MIXED

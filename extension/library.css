@@ -203,8 +203,11 @@ details[open] summary:after { transform: rotate(225deg); }
 .panel h3 { font-size: 14.5px; margin: 16px 0 4px; }
 label { display: grid; gap: 5px; font-weight: 600; font-size: 13.5px; }
 select { width: 100%; min-width: 0; max-width: 24rem; }
-#backend-hint, #ingest-hint { margin: 6px 0 0; font-size: 13px; }
-#backend-status:not(:empty), #ingest-status:not(:empty) { margin: 8px 0 0; font-size: 13px; color: var(--accent); }
+.panel label + label { margin-top: 10px; }
+textarea { width: 100%; max-width: 34rem; min-height: 76px; padding: 8px 10px; font: inherit; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: var(--r-control); resize: vertical; }
+textarea:focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
+#backend-hint, #ingest-hint, #asr-hint { margin: 6px 0 0; font-size: 13px; }
+#backend-status:not(:empty), #ingest-status:not(:empty), #asr-status:not(:empty) { margin: 8px 0 0; font-size: 13px; color: var(--accent); }
 label.check-row { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; margin-top: 6px; }
 label.check-row input[type="checkbox"] { width: 16px; height: 16px; margin: 0; accent-color: var(--accent); }
 .inline-actions { margin-top: 10px; display: flex; gap: 8px; flex-wrap: wrap; }

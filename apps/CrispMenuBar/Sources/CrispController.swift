@@ -621,7 +621,12 @@ final class CrispController: ObservableObject {
             lastBanner = "Refused symlinked CrispLocal/settings.json"
             return
         }
-        let payload: [String: Any] = ["autoIngest": autoIngestGbrain]
+        var payload: [String: Any] = [:]
+        if let existingData = try? Data(contentsOf: recorderSettingsFile),
+           let existingDict = try? JSONSerialization.jsonObject(with: existingData) as? [String: Any] {
+            payload = existingDict
+        }
+        payload["autoIngest"] = autoIngestGbrain
         if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys]) {
             let tmp = crispLocalDir.appendingPathComponent(".settings.\(UUID().uuidString).tmp")
             do {

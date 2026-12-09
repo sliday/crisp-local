@@ -4,12 +4,8 @@ set -euo pipefail
 umask 077
 if (( $# != 2 )); then echo 'usage: asr/transcribe INPUT_AUDIO OUTPUT_JSON' >&2; exit 64; fi
 root=$(cd "$(dirname "$0")" && pwd)
-exe="$root/.build/release/LocalASR"
-[[ -x "$exe" ]] || { echo "Missing LocalASR. Run asr/build first (see asr/README.md)." >&2; exit 69; }
-model=${CRISP_PARAKEET_MODEL:-"$HOME/Library/Application Support/FluidAudio/Models/parakeet-tdt-0.6b-v3"}
-for f in Encoder.mlmodelc Decoder.mlmodelc Preprocessor.mlmodelc JointDecisionv3.mlmodelc parakeet_vocab.json; do
-  [[ -e "$model/$f" ]] || { echo "Incomplete/legacy local Parakeet V3 cache: missing $f in $model. See asr/README.md." >&2; exit 66; }
-done
+engine=${CRISP_ASR_ENGINE:-parakeet}
+
 [[ -f "$1" && -r "$1" ]] || { echo 'Input is not a readable local file' >&2; exit 66; }
 [[ ! "$1" -ef "$2" ]] || { echo 'Refusing to overwrite input audio' >&2; exit 64; }
 export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
@@ -21,4 +17,43 @@ trap 'exit 143' TERM
 # Resolve filename as absolute before passing to FFmpeg; restrict demuxer protocols as well.
 input=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
 ffmpeg -nostdin -hide_banner -loglevel error -xerror -protocol_whitelist file,pipe -i "$input" -map 0:a:0 -vn -ac 1 -ar 16000 -c:a pcm_s16le "$tmp/audio.wav"
+
+if [[ "$engine" == "whisper" ]]; then
+  cli=${CRISP_WHISPER_CLI:-}
+  if [[ -z "$cli" ]]; then
+    for cand in /opt/homebrew/bin/whisper-cli /usr/local/bin/whisper-cli; do
+      if [[ -x "$cand" ]]; then cli="$cand"; break; fi
+    done
+  fi
+  [[ -n "$cli" && -x "$cli" ]] || { echo "Missing whisper-cli. Install via: brew install whisper-cpp" >&2; exit 69; }
+  wmodel=${CRISP_WHISPER_MODEL:-}
+  [[ -n "$wmodel" && -f "$wmodel" && ! -L "$wmodel" ]] || { echo "Missing local Whisper model .bin file. Configure CRISP_WHISPER_MODEL or place a ggml-*.bin model in WhisperModels." >&2; exit 66; }
+  "$cli" -m "$wmodel" -f "$tmp/audio.wav" -l auto -oj -of "$tmp/whisper" --no-prints >/dev/null
+  node_bin=${CRISP_NODE:-node}
+  "$node_bin" -e '
+    const fs = require("node:fs");
+    const raw = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+    const items = Array.isArray(raw.transcription) ? raw.transcription : [];
+    const segs = [];
+    for (const item of items) {
+      const text = String(item?.text ?? "").replace(/\s+/g, " ").trim();
+      if (!text || /^\[.*\]$/.test(text) || /^\(.*\)$/.test(text)) continue;
+      const fromMs = Number(item?.offsets?.from ?? 0);
+      const toMs = Number(item?.offsets?.to ?? fromMs);
+      if (!Number.isFinite(fromMs) || !Number.isFinite(toMs) || fromMs < 0) continue;
+      const start = Math.max(0, fromMs / 1000);
+      const end = Math.max(start, toMs / 1000);
+      segs.push({ start, end, text });
+    }
+    fs.writeFileSync(process.argv[2], JSON.stringify(segs, null, 2) + "\n", { mode: 0o600 });
+  ' "$tmp/whisper.json" "$2"
+  exit 0
+fi
+
+exe="$root/.build/release/LocalASR"
+[[ -x "$exe" ]] || { echo "Missing LocalASR. Run asr/build first (see asr/README.md)." >&2; exit 69; }
+model=${CRISP_PARAKEET_MODEL:-"$HOME/Library/Application Support/FluidAudio/Models/parakeet-tdt-0.6b-v3"}
+for f in Encoder.mlmodelc Decoder.mlmodelc Preprocessor.mlmodelc JointDecisionv3.mlmodelc parakeet_vocab.json; do
+  [[ -e "$model/$f" ]] || { echo "Incomplete/legacy local Parakeet V3 cache: missing $f in $model. See asr/README.md." >&2; exit 66; }
+done
 "$exe" "$model" "$tmp/audio.wav" "$2"

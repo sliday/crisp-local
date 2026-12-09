@@ -30,7 +30,7 @@ function recordingRow(x,date){
 }
 async function refresh(){
   const button=$('refresh'); if(button.disabled)return;button.disabled=true;
-  try{const res=await bridge({op:'library'});const {items}=res;const ingestBox=$('auto-ingest');if(ingestBox&&typeof res.autoIngest==='boolean')ingestBox.checked=res.autoIngest;const groups=new Map();
+  try{const res=await bridge({op:'library'});const {items}=res;const ingestBox=$('auto-ingest');if(ingestBox&&typeof res.autoIngest==='boolean')ingestBox.checked=res.autoIngest;if(res.settings||res.models)syncAsrControls(res.settings||{},res.models||{});const groups=new Map();
     for(const x of items){const date=new Date(x.at),day=Number.isFinite(date.getTime())?dayFormat.format(date):'Date unavailable';
       if(!groups.has(day)){const section=el('section','day'),rows=el('div','rows');section.append(el('h3','',day),rows);groups.set(day,{section,rows});}
       groups.get(day).rows.append(recordingRow(x,date));
@@ -238,6 +238,57 @@ if(micButton) micButton.onclick=async()=>{
   }catch{
     if(out)out.textContent='Microphone access was denied or unavailable. Check browser site permissions or toggle Mic: Off in Meet.';
   }finally{micButton.disabled=false;}
+};
+let defaultCleanupPromptText='';
+function syncAsrControls(settings, models){
+  const asrSel=$('asr-engine'), wWrap=$('whisper-model-wrap'), wSel=$('whisper-model'), cSel=$('cleanup-model'), pBox=$('cleanup-prompt');
+  if(!asrSel||!cSel||!pBox)return;
+  if(typeof models.defaultCleanupPrompt==='string'&&models.defaultCleanupPrompt) defaultCleanupPromptText=models.defaultCleanupPrompt;
+  asrSel.value=settings.asrEngine==='whisper'?'whisper':'parakeet';
+  if(wSel){
+    const wList=Array.isArray(models.whisperModels)?models.whisperModels:[];
+    const opts=[el('option','',wList.length?'Auto ('+wList[0].name+')':'No local .bin models found')];
+    opts[0].value='';
+    for(const m of wList){const o=el('option','',`${m.name}${m.sizeMB?` (${m.sizeMB} MB)`:''}`);o.value=m.name;opts.push(o);}
+    wSel.replaceChildren(...opts);
+    wSel.value=typeof settings.whisperModel==='string'?settings.whisperModel:'';
+  }
+  if(wWrap) wWrap.hidden=asrSel.value!=='whisper';
+  const oList=Array.isArray(models.ollamaModels)?models.ollamaModels:[];
+  const cOpts=[el('option','','Off (original ASR only)')]; cOpts[0].value='';
+  const seen=new Set(['']);
+  for(const m of oList){
+    const o=el('option','',`${m.name}${m.sizeGB?` (${m.sizeGB} GB)`:''}`);
+    o.value=m.name; cOpts.push(o); seen.add(m.name);
+  }
+  if(settings.cleanupModel&&!seen.has(settings.cleanupModel)){
+    const o=el('option','',`${settings.cleanupModel} (saved)`);
+    o.value=settings.cleanupModel; cOpts.push(o);
+  }
+  cSel.replaceChildren(...cOpts);
+  cSel.value=typeof settings.cleanupModel==='string'?settings.cleanupModel:'';
+  pBox.placeholder=defaultCleanupPromptText||pBox.placeholder;
+  if(typeof settings.cleanupPrompt==='string') pBox.value=settings.cleanupPrompt;
+}
+const asrSel=$('asr-engine'), wWrap=$('whisper-model-wrap'), saveAsrBtn=$('save-asr'), resetPromptBtn=$('reset-prompt');
+if(asrSel) asrSel.onchange=()=>{ if(wWrap) wWrap.hidden=asrSel.value!=='whisper'; };
+if(resetPromptBtn) resetPromptBtn.onclick=()=>{ const pBox=$('cleanup-prompt'); if(pBox) pBox.value=''; };
+if(saveAsrBtn) saveAsrBtn.onclick=async()=>{
+  const out=$('asr-status');
+  if(saveAsrBtn.disabled)return;
+  saveAsrBtn.disabled=true;
+  try{
+    const patch={
+      asrEngine:$('asr-engine')?.value==='whisper'?'whisper':'parakeet',
+      whisperModel:$('whisper-model')?.value||'',
+      cleanupModel:$('cleanup-model')?.value||'',
+      cleanupPrompt:($('cleanup-prompt')?.value||'').trim(),
+    };
+    const saved=await bridge({op:'set-settings',...patch});
+    if(out) out.textContent=`Saved: ${saved.asrEngine==='whisper'?'Whisper':'Parakeet v3'} ASR · Cleanup ${saved.cleanupModel||'Off'}. Applies to next recording.`;
+  }catch{
+    if(out) out.textContent='Could not save transcription settings.';
+  }finally{saveAsrBtn.disabled=false;}
 };
 const autoIngestBox=$('auto-ingest');
 if(autoIngestBox) autoIngestBox.onchange=async()=>{
