@@ -1,0 +1,22 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-3.0-only
+# Build-time only, no driver, bundle install, browser or audio device. See tools/werman/README.md.
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd); root=$(cd "$here/../.." && pwd); W=${WASI_SDK_PATH:?Set WASI_SDK_PATH to wasi-sdk-27.0}; src=${WERMAN_SRC:-}; pin=0b8c03b368ca609247a0cb65b0c8eb651759dd69
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/crisp-werman.XXXXXXXX");trap 'rm -rf "$tmp"' EXIT
+if [[ -n "$src" ]]; then
+  [[ $(git -C "$src" rev-parse HEAD) == "$pin" ]] && git -C "$src" diff --quiet "$pin" -- src/common external/rnnoise || { echo 'Wrong/modified Werman checkout'; exit 1; }
+else
+  [[ $(shasum -a 256 "$here/upstream-source.tar.gz" | awk '{print $1}') == '42ffa88e14ff6e8a3e95c126bf3f641f47667ca1b2c9a950f994a44381830863' ]] || { echo 'Source checksum mismatch'; exit 1; }
+  mkdir "$tmp/src";tar -xzf "$here/upstream-source.tar.gz" -C "$tmp/src";src="$tmp/src"
+fi
+rn="$src/external/rnnoise"; flags=(-O3 -msimd128 -DNDEBUG -DDISABLE_DEBUG_FLOAT -I"$rn/include" -I"$rn/src")
+for n in celt_lpc denoise kiss_fft nnet nnet_default parse_lpcnet_weights pitch rnn rnnoise_tables rnnoise_data;do "$W/bin/clang" "${flags[@]}" -c "$rn/src/$n.c" -o "$tmp/$n.o"; done
+# Stats are std::atomic<12-byte struct> for native cross-thread UI readers. In the web
+# module there is exactly one thread, no shared memory or UI reader; use simple value storage.
+mkdir -p "$tmp/common"; sed 's/std::atomic<RnNoiseStats> m_stats;/struct { RnNoiseStats value{}; RnNoiseStats load() const { return value; } void store(RnNoiseStats v) { value=v; } } m_stats;/' "$src/src/common/include/common/RnNoiseCommonPlugin.h" > "$tmp/common/RnNoiseCommonPlugin.h"
+"$W/bin/clang++" "${flags[@]}" -std=c++14 -fno-exceptions -fno-rtti -I"$tmp" -c "$src/src/common/src/RnNoiseCommonPlugin.cpp" -o "$tmp/core.o"
+"$W/bin/clang++" "${flags[@]}" -std=c++14 -fno-exceptions -fno-rtti -I"$tmp" -c "$here/adapter.cpp" -o "$tmp/wrap.o"
+"$W/bin/clang++" -mexec-model=reactor -Wl,-z,stack-size=1048576 -Wl,--initial-memory=16777216 -Wl,--max-memory=16777216 -Wl,--strip-all -Wl,--export=crisp_new -Wl,--export=crisp_in -Wl,--export=crisp_out -Wl,--export=crisp_render -Wl,--export=crisp_latency -Wl,--export=crisp_delete "$tmp"/*.o -o "$tmp/werman.wasm"
+cp "$tmp/werman.wasm" "$root/extension/dsp/werman.wasm"; echo 'Built extension/dsp/werman.wasm'

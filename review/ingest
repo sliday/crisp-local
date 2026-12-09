@@ -1,0 +1,7 @@
+#!/usr/bin/env node
+(async () => {
+  (await import("./brain.mjs")).cli(["ingest", ...process.argv.slice(2)]);
+})().catch((e) => {
+  console.error(e.message);
+  process.exitCode = 1;
+});

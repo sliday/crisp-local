@@ -1,0 +1,8 @@
+#!/bin/sh
+# Same runtime policy as bin/crisp; never call an HTTP endpoint.
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+for runtime in "${CRISP_NODE:-node}" "$HOME"/.nvm/versions/node/v2*/bin/node; do
+  if "$runtime" -e 'process.exit(+process.versions.node.split(".")[0] >= 22 ? 0 : 1)' >/dev/null 2>&1; then exec "$runtime" "$ROOT/src/import.mjs" "$@"; fi
+done
+printf '%s\n' 'Node.js 22+ required. Set CRISP_NODE.' >&2; exit 1

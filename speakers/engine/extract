@@ -1,0 +1,15 @@
+#!/bin/bash
+# Offline: this executable does not download anything or run the setup script.
+set -euo pipefail
+umask 077
+[[ $# == 3 ]] || { echo 'Usage: speakers/engine/extract INPUT_AUDIO WINDOWS_JSON OUTPUT_JSON' >&2; exit 64; }
+here=$(cd "$(dirname "$0")" && pwd)
+model="${CRISP_SPEAKER_CACHE:-$HOME/Library/Application Support/CrispLocal/SpeakerModels}/campplus-v2-f316edbc70d9023a94aaf8965538aba4330dc28e"
+[[ -f "$model/CamPlusPlus_v2.mlmodelc/weights/weight.bin" && -x "$here/.build/extractor" ]] || { echo 'Voice engine not set up: run speakers/engine/setup once (public model download).' >&2; exit 69; }
+[[ -f "$1" && -f "$2" ]] || { echo 'Input audio and windows JSON must be local files' >&2; exit 66; }
+# Protect immutable audio and caller windows. The output itself may be atomically replaced.
+[[ ! "$1" -ef "$3" && ! "$2" -ef "$3" ]] || { echo 'Output collides with input' >&2; exit 64; }
+input=$(cd -P -- "$(dirname -- "$1")" && pwd)/$(basename -- "$1")
+export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"; tmp=$(mktemp -d "${TMPDIR:-/tmp}/crisp-embed.XXXXXXXX");trap 'rm -rf "$tmp"' EXIT;trap 'exit 130' INT; trap 'exit 143' TERM
+ffmpeg -v error -xerror -nostdin -protocol_whitelist file -format_whitelist 'matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,wav,aiff,flac,ogg,mp3,aac,caf' -i "$input" -map 0:a:0 -vn -ac 1 -ar 16000 -af 'asetpts=PTS-STARTPTS,aresample=async=1:first_pts=0' -c:a pcm_f32le -f f32le "$tmp/audio.f32"
+"$here/.build/extractor" "$model" "$tmp/audio.f32" "$2" "$3"

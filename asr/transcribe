@@ -1,0 +1,24 @@
+#!/bin/bash
+# Local-only: deliberately never build, install or fetch models while transcribing.
+set -euo pipefail
+umask 077
+if (( $# != 2 )); then echo 'usage: asr/transcribe INPUT_AUDIO OUTPUT_JSON' >&2; exit 64; fi
+root=$(cd "$(dirname "$0")" && pwd)
+exe="$root/.build/release/LocalASR"
+[[ -x "$exe" ]] || { echo "Missing LocalASR. Run asr/build first (see asr/README.md)." >&2; exit 69; }
+model=${CRISP_PARAKEET_MODEL:-"$HOME/Library/Application Support/FluidAudio/Models/parakeet-tdt-0.6b-v3"}
+for f in Encoder.mlmodelc Decoder.mlmodelc Preprocessor.mlmodelc JointDecisionv3.mlmodelc parakeet_vocab.json; do
+  [[ -e "$model/$f" ]] || { echo "Incomplete/legacy local Parakeet V3 cache: missing $f in $model. See asr/README.md." >&2; exit 66; }
+done
+[[ -f "$1" && -r "$1" ]] || { echo 'Input is not a readable local file' >&2; exit 66; }
+[[ ! "$1" -ef "$2" ]] || { echo 'Refusing to overwrite input audio' >&2; exit 64; }
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+command -v ffmpeg >/dev/null || { echo 'ffmpeg required; brew install ffmpeg' >&2; exit 69; }
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/crisp-asr.XXXXXXXX")
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+# Resolve filename as absolute before passing to FFmpeg; restrict demuxer protocols as well.
+input=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+ffmpeg -nostdin -hide_banner -loglevel error -xerror -protocol_whitelist file,pipe -i "$input" -map 0:a:0 -vn -ac 1 -ar 16000 -c:a pcm_s16le "$tmp/audio.wav"
+"$exe" "$model" "$tmp/audio.wav" "$2"

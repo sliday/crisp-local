@@ -1,0 +1,6 @@
+.venv/
+.cache/
+.vendor/
+.build/
+__pycache__/
+*.wav

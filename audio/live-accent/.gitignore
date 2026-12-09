@@ -1,0 +1,5 @@
+.venv/
+.vendor/
+.cache/
+*.wav
+!references/.gitkeep

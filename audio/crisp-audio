@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+make -s -C "$ROOT" all >&2
+exec "$ROOT/.build/crisp-audio" "$@"

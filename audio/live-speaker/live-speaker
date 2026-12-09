@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+make -s -C "$ROOT" all
+exec "$ROOT/.build/live-speaker" "$@"

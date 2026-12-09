@@ -1,0 +1,13 @@
+#!/bin/sh
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+# Check nvm Node 22+ first to avoid broken Homebrew node dylibs aborting noisily.
+for runtime in "${CRISP_NODE:-}" "$HOME"/.nvm/versions/node/v2*/bin/node "$(command -v node 2>/dev/null || true)"; do
+  [ -n "$runtime" ] && [ -x "$runtime" ] || continue
+  if ("$runtime" -e 'process.exit(+process.versions.node.split(".")[0] >= 22 ? 0 : 1)') >/dev/null 2>&1; then
+    export PATH="$(dirname "$runtime"):$PATH:/opt/homebrew/bin:/usr/local/bin"
+    exec "$runtime" "$ROOT/tools/test-harness/run.mjs" "$@"
+  fi
+done
+printf '%s\n' 'Node.js 22+ required. Set CRISP_NODE to the executable.' >&2
+exit 1

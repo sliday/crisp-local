@@ -1,0 +1,33 @@
+#!/bin/sh
+set -eu
+usage() {
+  cat <<'HELP'
+Usage: audio/live-speaker/speaker-alias build | check | ensure | remove
+  build   Compile only. Does not access Core Audio devices.
+  check   Validate the cable and existing alias; read-only.
+  ensure  Explicitly register a public Crisp Speaker if absent.
+  remove  Remove only the verified Crisp Speaker alias when inactive.
+Requires stock BlackHole 16ch, never the microphone's BlackHole 2ch.
+Select Crisp Speaker as the calling app's speaker, never its microphone or a
+system default. This is a 16-channel alias, not a stereo remapper. Assign
+stereo L/R to outputs 1/2 and have the playback helper read cable inputs 1/2.
+Audio sent to other channels can be lost. The alias alone does not play sound.
+HELP
+}
+case "$#:${1:-}" in
+  1:build|1:check|1:ensure|1:remove) ;;
+  1:-h|1:--help) usage; exit 0 ;;
+  *) usage >&2; exit 64 ;;
+esac
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+bin="$root/.build/crisp-speaker-alias"
+src="$root/alias.m"
+if [ ! -x "$bin" ] || [ "$src" -nt "$bin" ] || [ "$root/speaker-alias" -nt "$bin" ]; then
+  mkdir -p "$root/.build"
+  tmp=$(mktemp "$bin.XXXXXX")
+  trap 'rm -f "$tmp"' EXIT
+  xcrun clang -O2 -fobjc-arc -Wall -Wextra -Werror "$src" -framework Foundation -framework CoreAudio -o "$tmp"
+  chmod 755 "$tmp"
+  mv -f "$tmp" "$bin"
+fi
+[ "$1" = build ] || exec "$bin" "$1"

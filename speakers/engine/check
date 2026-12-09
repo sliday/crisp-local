@@ -1,0 +1,10 @@
+#!/bin/bash
+# Optional speech fixture stays local; requires node 22+, ffmpeg and ./setup.
+set -euo pipefail
+umask 077
+here=$(cd "$(dirname "$0")" && pwd);tmp=$(mktemp -d "${TMPDIR:-/tmp}/crisp-engine-check.XXXXXXXX");trap 'rm -rf "$tmp"' EXIT
+export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"
+ffmpeg -v error -f lavfi -i anullsrc=r=16000:cl=mono -t 3 -c:a pcm_s16le "$tmp/silence.wav"
+printf '[{"start":0,"end":2},{"start":1,"end":1.1},{"start":4,"end":6},{"start":-1,"end":1}]' > "$tmp/windows.json"
+"$here/extract" "$tmp/silence.wav" "$tmp/windows.json" "$tmp/output.json"
+node -e 'const fs=require("fs");let a=JSON.parse(fs.readFileSync(process.argv[1])),w=JSON.parse(fs.readFileSync(process.argv[2]));if(a.length!==w.length||!a.every((r,i)=>r.embedding===null&&r.start===w[i].start&&r.end===w[i].end))throw Error("Expected 4 null, aligned outputs");if((fs.statSync(process.argv[1]).mode&0o077)!==0)throw Error("Output too permissive");console.log("PASS: silence rejection, short/negative/out-of-range rejection, preserved order, private permissions.")' "$tmp/output.json" "$tmp/windows.json"

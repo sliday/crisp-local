@@ -1,0 +1,1 @@
+campplus-v2-192:FluidInference/campplus-coreml@f316edbc70d9023a94aaf8965538aba4330dc28e:kaldi-cmn-v1

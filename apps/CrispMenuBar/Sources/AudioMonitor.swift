@@ -1,0 +1,242 @@
+import CoreAudio
+import Foundation
+
+struct AudioDeviceInfo: Identifiable, Hashable {
+    let id: AudioDeviceID
+    let uid: String
+    let name: String
+    let transport: UInt32
+    let inChannels: Int
+    let outChannels: Int
+    let inRate: Int
+    let outRate: Int
+    let isDefaultInput: Bool
+    let isDefaultOutput: Bool
+    let isAlive: Bool
+
+    var isPhysical: Bool {
+        switch transport {
+        case kAudioDeviceTransportTypeBuiltIn,
+             kAudioDeviceTransportTypeUSB,
+             kAudioDeviceTransportTypeBluetooth,
+             kAudioDeviceTransportTypeBluetoothLE,
+             kAudioDeviceTransportTypeThunderbolt,
+             kAudioDeviceTransportTypePCI,
+             kAudioDeviceTransportTypeFireWire,
+             kAudioDeviceTransportTypeDisplayPort,
+             kAudioDeviceTransportTypeHDMI:
+            return true
+        default:
+            return false
+        }
+    }
+
+    var isSupportedInputRate: Bool {
+        [8000, 16000, 24000, 32000, 44100, 48000, 88200, 96000].contains(inRate)
+    }
+
+    var isSupportedOutputRate: Bool {
+        [16000, 24000, 32000, 44100, 48000, 88200, 96000].contains(outRate)
+    }
+
+    var isEligibleMic: Bool {
+        isPhysical && isAlive && inChannels > 0 && isSupportedInputRate
+    }
+
+    var isEligibleSpeaker: Bool {
+        isPhysical && isAlive && outChannels > 0 && isSupportedOutputRate
+    }
+
+    var transportBadge: String {
+        switch transport {
+        case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE:
+            return "Bluetooth"
+        case kAudioDeviceTransportTypeUSB:
+            return "USB"
+        case kAudioDeviceTransportTypeBuiltIn:
+            return "Built-in"
+        case kAudioDeviceTransportTypeHDMI, kAudioDeviceTransportTypeDisplayPort:
+            return "Display"
+        default:
+            return "Audio"
+        }
+    }
+}
+
+struct AudioSnapshot {
+    let devices: [AudioDeviceInfo]
+    let hasBlackHole2ch: Bool
+    let hasBlackHole2chOnDisk: Bool
+    let hasBlackHole16ch: Bool
+    let hasBlackHole16chOnDisk: Bool
+    let hasCrispMicAlias: Bool
+    let hasCrispSpeakerAlias: Bool
+    let crispMicInUse: Bool
+    let crispSpeakerInUse: Bool
+    let activeInputAppNames: [String]
+    let defaultInputUID: String?
+    let defaultOutputUID: String?
+
+    var eligibleMics: [AudioDeviceInfo] { devices.filter(\.isEligibleMic) }
+    var eligibleSpeakers: [AudioDeviceInfo] { devices.filter(\.isEligibleSpeaker) }
+}
+
+final class CoreAudioMonitor {
+    static let blackHole2chUID = "BlackHole2ch_UID"
+    static let blackHole16chUID = "BlackHole16ch_UID"
+    static let crispMicAliasUID = "app.crisp-local.blackhole2ch.mic"
+    static let crispSpeakerAliasUID = "app.crisp-local.blackhole16ch.speaker"
+
+    // Call / browser apps whose active audio input indicates a live call or meeting preview
+    private static let callBundleHints = [
+        "google.chrome", "company.thebrowser", "aside", "safari", "firefox",
+        "brave", "microsoft.edgemac", "zoom.us", "tinyspeck.slackmacgap",
+        "microsoft.teams", "hnc.discord", "apple.facetime", "cisco.webex",
+        "meet", "loom", "riverside", "obsproject", "telegram", "whatsapp",
+        "skype", "pop.app", "tuple"
+    ]
+
+    private static func getUInt32(_ id: AudioObjectID, _ sel: AudioObjectPropertySelector, _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal, defaultVal: UInt32 = 0) -> UInt32 {
+        var addr = AudioObjectPropertyAddress(mSelector: sel, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+        var val = defaultVal
+        var sz = UInt32(MemoryLayout<UInt32>.size)
+        let st = withUnsafeMutableBytes(of: &val) { ptr in
+            AudioObjectGetPropertyData(id, &addr, 0, nil, &sz, ptr.baseAddress!)
+        }
+        return st == noErr ? val : defaultVal
+    }
+
+    private static func getPID(_ id: AudioObjectID, _ sel: AudioObjectPropertySelector) -> pid_t {
+        var addr = AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var val: pid_t = 0
+        var sz = UInt32(MemoryLayout<pid_t>.size)
+        let st = withUnsafeMutableBytes(of: &val) { ptr in
+            AudioObjectGetPropertyData(id, &addr, 0, nil, &sz, ptr.baseAddress!)
+        }
+        return st == noErr ? val : 0
+    }
+
+    private static func getString(_ id: AudioObjectID, _ sel: AudioObjectPropertySelector) -> String {
+        var addr = AudioObjectPropertyAddress(mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var cf: Unmanaged<CFString>?
+        var sz = UInt32(MemoryLayout<CFString?>.size)
+        let st = AudioObjectGetPropertyData(id, &addr, 0, nil, &sz, &cf)
+        guard st == noErr, let s = cf?.takeRetainedValue() else { return "" }
+        return s as String
+    }
+
+    private static func getIDs(_ id: AudioObjectID, _ sel: AudioObjectPropertySelector, _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal) -> [AudioObjectID] {
+        var addr = AudioObjectPropertyAddress(mSelector: sel, mScope: scope, mElement: kAudioObjectPropertyElementMain)
+        var sz: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(id, &addr, 0, nil, &sz) == noErr, sz > 0, sz % 4 == 0 else { return [] }
+        var arr = [AudioObjectID](repeating: 0, count: Int(sz / 4))
+        guard AudioObjectGetPropertyData(id, &addr, 0, nil, &sz, &arr) == noErr else { return [] }
+        return arr
+    }
+
+    private static func streamStats(_ id: AudioDeviceID, input: Bool) -> (channels: Int, rate: Int) {
+        let scope = input ? kAudioDevicePropertyScopeInput : kAudioDevicePropertyScopeOutput
+        let streams = getIDs(id, kAudioDevicePropertyStreams, scope)
+        var ch = 0
+        var rate = 0
+        for s in streams {
+            var fmt = AudioStreamBasicDescription()
+            var sz = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+            var addr = AudioObjectPropertyAddress(mSelector: kAudioStreamPropertyVirtualFormat, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+            if AudioObjectGetPropertyData(s, &addr, 0, nil, &sz, &fmt) == noErr {
+                ch += Int(fmt.mChannelsPerFrame)
+                if rate == 0 { rate = Int(round(fmt.mSampleRate)) }
+            }
+        }
+        return (ch, rate)
+    }
+
+    private static func isDeviceRunningSomewhere(_ id: AudioDeviceID) -> Bool {
+        getUInt32(id, kAudioDevicePropertyDeviceIsRunningSomewhere) != 0
+    }
+
+    static func snapshot(excludingPIDs: Set<pid_t>) -> AudioSnapshot {
+        let sys = AudioObjectID(kAudioObjectSystemObject)
+        let defIn: AudioDeviceID = getUInt32(sys, kAudioHardwarePropertyDefaultInputDevice)
+        let defOut: AudioDeviceID = getUInt32(sys, kAudioHardwarePropertyDefaultOutputDevice)
+        let rawIDs = getIDs(sys, kAudioHardwarePropertyDevices)
+
+        var devs: [AudioDeviceInfo] = []
+        var hasBH2 = false, hasBH16 = false, hasMicAlias = false, hasSpkAlias = false
+        var micAliasID: AudioDeviceID = 0, spkAliasID: AudioDeviceID = 0
+        var bh2ID: AudioDeviceID = 0, bh16ID: AudioDeviceID = 0
+        var defInUID: String?
+        var defOutUID: String?
+
+        for id in rawIDs {
+            let uid = getString(id, kAudioDevicePropertyDeviceUID)
+            let name = getString(id, kAudioObjectPropertyName)
+            let transport: UInt32 = getUInt32(id, kAudioDevicePropertyTransportType)
+            let alive: UInt32 = getUInt32(id, kAudioDevicePropertyDeviceIsAlive)
+            let inSt = streamStats(id, input: true)
+            let outSt = streamStats(id, input: false)
+            if id == defIn { defInUID = uid }
+            if id == defOut { defOutUID = uid }
+            if uid == blackHole2chUID { hasBH2 = true; bh2ID = id }
+            if uid == blackHole16chUID { hasBH16 = true; bh16ID = id }
+            if uid == crispMicAliasUID { hasMicAlias = true; micAliasID = id }
+            if uid == crispSpeakerAliasUID { hasSpkAlias = true; spkAliasID = id }
+
+            devs.append(AudioDeviceInfo(
+                id: id, uid: uid, name: name, transport: transport,
+                inChannels: inSt.channels, outChannels: outSt.channels,
+                inRate: inSt.rate, outRate: outSt.rate,
+                isDefaultInput: id == defIn, isDefaultOutput: id == defOut,
+                isAlive: alive != 0
+            ))
+        }
+
+        // Inspect CoreAudio process list to identify active external call/browser apps
+        var activeInputApps: [String] = []
+        let procIDs = getIDs(sys, kAudioHardwarePropertyProcessObjectList)
+        let myPID = getpid()
+        for pObj in procIDs {
+            let pid: pid_t = getPID(pObj, kAudioProcessPropertyPID)
+            if pid == 0 || pid == myPID || excludingPIDs.contains(pid) { continue }
+            let runIn: UInt32 = getUInt32(pObj, kAudioProcessPropertyIsRunningInput)
+            guard runIn != 0 else { continue }
+            let bundle = getString(pObj, kAudioProcessPropertyBundleID)
+            let lower = bundle.lowercased()
+            if callBundleHints.contains(where: { lower.contains($0) }) {
+                let short = bundle.split(separator: ".").last.map(String.init) ?? bundle
+                if !activeInputApps.contains(short) { activeInputApps.append(short) }
+            }
+        }
+
+        // Detect live usage of Crisp Microphone / Crisp Speaker:
+        // - The aggregate alias itself (app.crisp-local.blackhole2ch.mic) is ONLY opened by external apps
+        //   (our helper writes to BlackHole2ch_UID directly, never to the alias!).
+        // - Additionally, when standby (no helper PIDs), BlackHole2ch_UID running also triggers immediately.
+        let aliasMicRunning = micAliasID != 0 && isDeviceRunningSomewhere(micAliasID)
+        let bh2RunningWhenIdle = excludingPIDs.isEmpty && bh2ID != 0 && isDeviceRunningSomewhere(bh2ID)
+        let crispMicInUse = aliasMicRunning || bh2RunningWhenIdle || (!activeInputApps.isEmpty && hasMicAlias)
+
+        let aliasSpkRunning = spkAliasID != 0 && isDeviceRunningSomewhere(spkAliasID)
+        let bh16RunningWhenIdle = excludingPIDs.isEmpty && bh16ID != 0 && isDeviceRunningSomewhere(bh16ID)
+        let crispSpeakerInUse = aliasSpkRunning || bh16RunningWhenIdle
+
+        let fm = FileManager.default
+        let hasBH2Disk = fm.fileExists(atPath: "/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver")
+        let hasBH16Disk = fm.fileExists(atPath: "/Library/Audio/Plug-Ins/HAL/BlackHole16ch.driver")
+
+        return AudioSnapshot(
+            devices: devs,
+            hasBlackHole2ch: hasBH2,
+            hasBlackHole2chOnDisk: hasBH2Disk,
+            hasBlackHole16ch: hasBH16,
+            hasBlackHole16chOnDisk: hasBH16Disk,
+            hasCrispMicAlias: hasMicAlias,
+            hasCrispSpeakerAlias: hasSpkAlias,
+            crispMicInUse: crispMicInUse,
+            crispSpeakerInUse: crispSpeakerInUse,
+            activeInputAppNames: activeInputApps,
+            defaultInputUID: defInUID,
+            defaultOutputUID: defOutUID
+        )
+    }
+}

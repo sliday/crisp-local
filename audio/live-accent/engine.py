@@ -1,0 +1,1027 @@
+#!/usr/bin/env python3
+"""
+Crisp Local — Real-Time Streaming English Accent Improvement Engine (Apple Silicon MPS)
+Powered by local Plachtaa/seed-vc (v1 XLSR/Whisper DiT + HiFT/BigVGAN, and v2 HuBERT-BSQ + AR/CFM + BigVGAN).
+Zero cloud calls after initial model cache. Supports optional zero-overhead merged DiT LoRA adapters (--lora).
+"""
+import argparse
+import contextlib
+import json
+import os
+import signal
+import sys
+import time
+import types
+import warnings
+from pathlib import Path
+
+os.environ.setdefault("OMP_NUM_THREADS", "4")
+os.environ.setdefault("TQDM_DISABLE", "1")
+if sys.platform == "darwin":
+    os.environ.setdefault("PYTORCH_ENABLE_MPS_FALLBACK", "1")
+
+warnings.simplefilter("ignore")
+
+ROOT = Path(__file__).resolve().parent
+VENDOR = ROOT / ".vendor" / "seed-vc"
+CACHE = ROOT / ".cache" / "hf"
+os.environ.setdefault("HF_HOME", str(CACHE))
+os.environ.setdefault("MPLCONFIGDIR", str(ROOT / ".cache" / "mpl"))
+
+if not VENDOR.is_dir():
+    sys.stderr.write(f"Missing Seed-VC checkout at {VENDOR}. Run audio/live-accent/setup.sh first.\n")
+    sys.exit(1)
+
+# Seed-VC v2 imports pydub only for optional MP3 export; stub if absent so v2 works without pydub/ffmpeg.
+if "pydub" not in sys.modules:
+    try:
+        import pydub  # noqa: F401
+    except ImportError:
+        _pydub_stub = types.ModuleType("pydub")
+        _pydub_stub.AudioSegment = None
+        sys.modules["pydub"] = _pydub_stub
+
+sys.path.insert(0, str(VENDOR))
+
+import librosa
+import numpy as np
+import soundfile as sf
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import torchaudio
+import yaml
+
+
+PRESETS = {
+    "fast": {
+        "arch": "v1",
+        "repo": "Plachta/Seed-VC",
+        "ckpt": "DiT_uvit_tat_xlsr_ema.pth",
+        "cfg": "config_dit_mel_seed_uvit_xlsr_tiny.yml",
+        "default_block_ms": 240.0,
+        "default_steps": 4,
+        "default_extra": 0.8,
+        "default_extra_ce": 1.6,
+    },
+    "clarity": {
+        "arch": "v1",
+        "repo": "Plachta/Seed-VC",
+        "ckpt": "DiT_seed_v2_uvit_whisper_small_wavenet_bigvgan_pruned.pth",
+        "cfg": "config_dit_mel_seed_uvit_whisper_small_wavenet.yml",
+        "default_block_ms": 360.0,
+        "default_steps": 4,
+        "default_extra": 0.5,
+        "default_extra_ce": 1.0,
+    },
+    "v2-accent": {
+        "arch": "v2",
+        "cfg_rel": "configs/v2/vc_wrapper.yaml",
+        "default_block_ms": 360.0,
+        "default_steps": 4,
+        "default_extra": 0.5,
+        "default_extra_ce": 1.0,
+    },
+}
+
+
+def pick_device():
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    return torch.device("cpu")
+
+
+def sync_device(dev):
+    if dev.type == "mps":
+        torch.mps.synchronize()
+    elif dev.type == "cuda":
+        torch.cuda.synchronize()
+
+
+def _get_submodule(root: nn.Module, path: str) -> nn.Module:
+    cur = root
+    for part in path.split("."):
+        cur = getattr(cur, part)
+    return cur
+
+
+@torch.no_grad()
+def apply_lora_checkpoint(estimator: nn.Module, lora_path: str, scale: float = 1.0) -> dict:
+    """
+    Load a Crisp Seed-VC DiT LoRA (.pt or .safetensors) and merge W += (alpha/r) * scale * (B @ A)
+    directly into nn.Linear weights at startup so per-block runtime overhead is 0.0 ms.
+    """
+    path = Path(lora_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"LoRA adapter file not found: {path}")
+
+    if path.suffix.lower() == ".safetensors":
+        from safetensors import safe_open
+
+        weights = {}
+        with safe_open(str(path), framework="pt", device="cpu") as f:
+            st_meta = f.metadata() or {}
+            for key in f.keys():
+                if key.endswith(".lora_A"):
+                    mod_name = key[: -len(".lora_A")]
+                    weights.setdefault(mod_name, {})["lora_A"] = f.get_tensor(key)
+                elif key.endswith(".lora_B"):
+                    mod_name = key[: -len(".lora_B")]
+                    weights.setdefault(mod_name, {})["lora_B"] = f.get_tensor(key)
+        rank = int(st_meta.get("rank", 16))
+        alpha = float(st_meta.get("alpha", 32.0))
+        lora_preset = st_meta.get("preset", "")
+    else:
+        payload = torch.load(str(path), map_location="cpu", weights_only=False)
+        if not isinstance(payload, dict) or "weights" not in payload:
+            raise ValueError(f"Invalid LoRA checkpoint format: {path}")
+        weights = payload["weights"]
+        rank = int(payload["rank"])
+        alpha = float(payload["alpha"])
+        lora_preset = payload.get("preset", "")
+
+    scaling = (alpha / max(1, rank)) * float(scale)
+    merged_layers = 0
+    for mod_name, pair in weights.items():
+        mod = _get_submodule(estimator, mod_name)
+        if not isinstance(mod, nn.Linear):
+            raise TypeError(f"LoRA target {mod_name} is {type(mod).__name__}, expected nn.Linear")
+        lora_a = pair["lora_A"].float()
+        lora_b = pair["lora_B"].float()
+        delta = (lora_b @ lora_a) * scaling
+        if tuple(delta.shape) != tuple(mod.weight.shape):
+            raise ValueError(
+                f"LoRA shape mismatch at {mod_name}: adapter={tuple(delta.shape)} vs model={tuple(mod.weight.shape)} "
+                f"(adapter preset={lora_preset!r})"
+            )
+        mod.weight.data.add_(delta.to(device=mod.weight.device, dtype=mod.weight.dtype))
+        merged_layers += 1
+
+    return {
+        "path": str(path),
+        "preset": lora_preset,
+        "rank": rank,
+        "alpha": alpha,
+        "scale": float(scale),
+        "mergedLayers": merged_layers,
+    }
+
+
+def load_engine(preset_name, device, fp16=True, lora_path=None, lora_scale=1.0, convert_style=False):
+    prev_cwd = os.getcwd()
+    os.chdir(VENDOR)
+    try:
+        with contextlib.redirect_stdout(sys.stderr):
+            p = PRESETS[preset_name]
+            if p["arch"] == "v2":
+                eng = _load_engine_v2_impl(preset_name, device, fp16, convert_style=convert_style)
+                estimator = eng["vc"].cfm.estimator
+            else:
+                eng = _load_engine_v1_impl(preset_name, device, fp16)
+                estimator = eng["model"].cfm.estimator
+
+            eng["lora"] = None
+            if lora_path:
+                t_lora = time.perf_counter()
+                lora_info = apply_lora_checkpoint(estimator, lora_path, scale=lora_scale)
+                lora_info["mergeMs"] = round((time.perf_counter() - t_lora) * 1000.0, 2)
+                eng["lora"] = lora_info
+            return eng
+    finally:
+        os.chdir(prev_cwd)
+
+
+def _load_engine_v1_impl(preset_name, device, fp16=True):
+    from hf_utils import load_custom_model_from_hf
+    from modules.audio import mel_spectrogram
+    from modules.campplus.DTDNN import CAMPPlus
+    from modules.commons import build_model, load_checkpoint, recursive_munch
+
+    p = PRESETS[preset_name]
+    ckpt_path, cfg_path = load_custom_model_from_hf(p["repo"], p["ckpt"], p["cfg"])
+    with open(cfg_path, "r") as f:
+        config = yaml.safe_load(f)
+
+    model_params = recursive_munch(config["model_params"])
+    model_params.dit_type = "DiT"
+    model = build_model(model_params, stage="DiT")
+    hop_length = config["preprocess_params"]["spect_params"]["hop_length"]
+    sr = config["preprocess_params"]["sr"]
+
+    model, _, _, _ = load_checkpoint(
+        model, None, ckpt_path, load_only_params=True, ignore_modules=[], is_distributed=False
+    )
+    for key in model:
+        model[key].eval()
+        model[key].to(device)
+    model.cfm.estimator.setup_caches(max_batch_size=1, max_seq_length=8192)
+
+    campplus_path = load_custom_model_from_hf("funasr/campplus", "campplus_cn_common.bin", config_filename=None)
+    campplus = CAMPPlus(feat_dim=80, embedding_size=192)
+    campplus.load_state_dict(torch.load(campplus_path, map_location="cpu"))
+    campplus.eval().to(device)
+
+    vocoder_type = model_params.vocoder.type
+    if vocoder_type == "hifigan":
+        from modules.hifigan.f0_predictor import ConvRNNF0Predictor
+        from modules.hifigan.generator import HiFTGenerator
+
+        hift_cfg = yaml.safe_load(open(VENDOR / "configs/hifigan.yml", "r"))
+        hift = HiFTGenerator(**hift_cfg["hift"], f0_predictor=ConvRNNF0Predictor(**hift_cfg["f0_predictor"]))
+        hift_path = load_custom_model_from_hf("FunAudioLLM/CosyVoice-300M", "hift.pt", None)
+        hift.load_state_dict(torch.load(hift_path, map_location="cpu"))
+        hift.eval().to(device)
+        vocoder_fn = hift
+    elif vocoder_type == "bigvgan":
+        from modules.bigvgan import bigvgan
+
+        bv = bigvgan.BigVGAN.from_pretrained(model_params.vocoder.name, use_cuda_kernel=False)
+        bv.remove_weight_norm()
+        vocoder_fn = bv.eval().to(device)
+    else:
+        raise ValueError(f"Unsupported vocoder: {vocoder_type}")
+
+    tok_type = model_params.speech_tokenizer.type
+    if tok_type == "whisper":
+        from transformers import AutoFeatureExtractor, WhisperModel
+
+        wname = model_params.speech_tokenizer.name
+        wmodel = WhisperModel.from_pretrained(wname, torch_dtype=torch.float16).to(device)
+        del wmodel.decoder
+        wmodel.eval()
+        wfe = AutoFeatureExtractor.from_pretrained(wname)
+
+        @torch.no_grad()
+        def semantic_fn(waves_16k):
+            inp = wfe([waves_16k.squeeze(0).cpu().numpy()], sampling_rate=16000, return_tensors="pt", return_attention_mask=True)
+            feats = wmodel._mask_input_features(inp.input_features, attention_mask=inp.attention_mask).to(device)
+            out = wmodel.encoder(feats.to(wmodel.encoder.dtype), return_dict=True)
+            s = out.last_hidden_state.to(torch.float32)
+            return s[:, : waves_16k.size(-1) // 320 + 1]
+
+    elif tok_type == "xlsr":
+        from transformers import Wav2Vec2FeatureExtractor, Wav2Vec2Model
+
+        mname = model_params.speech_tokenizer.name
+        out_layer = model_params.speech_tokenizer.output_layer
+        fe = Wav2Vec2FeatureExtractor.from_pretrained(mname)
+        w2v = Wav2Vec2Model.from_pretrained(mname)
+        w2v.encoder.layers = w2v.encoder.layers[:out_layer]
+        w2v = w2v.to(device).eval().half()
+
+        @torch.no_grad()
+        def semantic_fn(waves_16k):
+            arrs = [waves_16k[b].cpu().numpy() for b in range(len(waves_16k))]
+            inp = fe(arrs, return_tensors="pt", return_attention_mask=True, padding=True, sampling_rate=16000).to(device)
+            out = w2v(inp.input_values.half())
+            return out.last_hidden_state.float()
+
+    else:
+        raise ValueError(f"Unsupported speech tokenizer: {tok_type}")
+
+    mel_fn_args = {
+        "n_fft": config["preprocess_params"]["spect_params"]["n_fft"],
+        "win_size": config["preprocess_params"]["spect_params"]["win_length"],
+        "hop_size": hop_length,
+        "num_mels": config["preprocess_params"]["spect_params"]["n_mels"],
+        "sampling_rate": sr,
+        "fmin": config["preprocess_params"]["spect_params"].get("fmin", 0),
+        "fmax": None if config["preprocess_params"]["spect_params"].get("fmax", "None") == "None" else 8000,
+        "center": False,
+    }
+    to_mel = lambda x: mel_spectrogram(x, **mel_fn_args)
+    return {
+        "arch": "v1",
+        "model": model,
+        "semantic_fn": semantic_fn,
+        "vocoder_fn": vocoder_fn,
+        "campplus": campplus,
+        "to_mel": to_mel,
+        "sr": sr,
+        "hop": hop_length,
+        "device": device,
+        "fp16": fp16 and device.type in ("mps", "cuda"),
+    }
+
+
+def _load_engine_v2_impl(preset_name, device, fp16=True, convert_style=False):
+    from hydra.utils import instantiate
+    from omegaconf import DictConfig
+
+    p = PRESETS[preset_name]
+    cfg = DictConfig(yaml.safe_load(open(VENDOR / p["cfg_rel"], "r")))
+    vc = instantiate(cfg)
+    vc.load_checkpoints()
+    vc.to(device)
+    vc.eval()
+
+    use_fp16 = fp16 and device.type in ("mps", "cuda")
+    dtype = torch.float16 if use_fp16 else torch.float32
+    if convert_style:
+        vc.setup_ar_caches(max_batch_size=1, max_seq_len=4096, dtype=dtype, device=device)
+
+    return {
+        "arch": "v2",
+        "vc": vc,
+        "sr": int(vc.sr),
+        "hop": int(vc.hop_size),
+        "device": device,
+        "fp16": use_fp16,
+        "dtype": dtype,
+        "convert_style": bool(convert_style),
+    }
+
+
+class StreamingAccentConverter:
+    """Real-time SOLA streaming accent converter for Seed-VC v1 presets (fast, clarity)."""
+
+    def __init__(
+        self,
+        eng,
+        ref_wav_path,
+        block_time=0.24,
+        crossfade_time=0.04,
+        extra_time=0.8,
+        extra_time_ce=1.6,
+        extra_time_right=0.02,
+        diffusion_steps=4,
+        cfg_rate=0.7,
+        max_prompt_sec=3.0,
+        silence_db=-45.0,
+    ):
+        self.eng = eng
+        self.device = eng["device"]
+        self.sr = eng["sr"]
+        self.hop = eng["hop"]
+        self.diffusion_steps = diffusion_steps
+        self.cfg_rate = cfg_rate
+        self.silence_rms = 10.0 ** (silence_db / 20.0)
+
+        # Frame geometry aligned to 20ms semantic frames (50 Hz -> 320 samples @ 16kHz)
+        self.zc = self.sr // 50
+        self.block_frame = int(round(block_time * self.sr / self.zc)) * self.zc
+        self.block_frame_16k = 320 * (self.block_frame // self.zc)
+        self.crossfade_frame = int(round(crossfade_time * self.sr / self.zc)) * self.zc
+        self.sola_buffer_frame = min(self.crossfade_frame, 4 * self.zc)
+        self.sola_search_frame = self.zc
+        self.extra_frame = int(round(extra_time * self.sr / self.zc)) * self.zc
+        self.extra_frame_ce = int(round(extra_time_ce * self.sr / self.zc)) * self.zc
+        self.extra_frame_right = int(round(extra_time_right * self.sr / self.zc)) * self.zc
+
+        self.input_len = self.extra_frame_ce + self.crossfade_frame + self.sola_search_frame + self.block_frame + self.extra_frame_right
+        self.input_len_16k = 320 * (self.input_len // self.zc)
+        self.ce_dit_diff_frames = (self.extra_frame_ce - self.extra_frame) // self.zc
+        self.return_frames = (self.block_frame + self.sola_buffer_frame + self.sola_search_frame) // self.zc
+        self.skip_head_frames = self.extra_frame_ce // self.zc
+        self.skip_tail_frames = self.extra_frame_right // self.zc
+
+        self.ring_16k = torch.zeros(self.input_len_16k, dtype=torch.float32, device=self.device)
+        self.sola_buffer = torch.zeros(self.sola_buffer_frame, dtype=torch.float32, device=self.device)
+        self.fade_in = torch.sin(0.5 * np.pi * torch.linspace(0.0, 1.0, self.sola_buffer_frame, device=self.device)) ** 2
+        self.fade_out = 1.0 - self.fade_in
+
+        # Precompute target accent reference conditioning once
+        ref_np, _ = librosa.load(str(ref_wav_path), sr=self.sr, mono=True)
+        ref_np = ref_np[: int(self.sr * max_prompt_sec)].astype(np.float32)
+        ref_t = torch.from_numpy(ref_np).to(self.device)
+        ref_16k = torchaudio.functional.resample(ref_t, self.sr, 16000)
+        with torch.no_grad():
+            s_ref = eng["semantic_fn"](ref_16k.unsqueeze(0))
+            fbank = torchaudio.compliance.kaldi.fbank(ref_16k.unsqueeze(0), num_mel_bins=80, dither=0, sample_frequency=16000)
+            fbank = fbank - fbank.mean(dim=0, keepdim=True)
+            self.style2 = eng["campplus"](fbank.unsqueeze(0))
+            self.mel2 = eng["to_mel"](ref_t.unsqueeze(0))
+            t2_len = torch.LongTensor([self.mel2.size(2)]).to(self.device)
+            self.prompt_cond = eng["model"].length_regulator(s_ref, ylens=t2_len, n_quantizers=3, f0=None)[0]
+
+        self.hang_blocks = 0
+
+    @property
+    def block_ms(self):
+        return 1000.0 * self.block_frame / self.sr
+
+    @property
+    def algorithmic_latency_ms(self):
+        return 1000.0 * (self.block_frame + self.sola_buffer_frame + self.extra_frame_right) / self.sr
+
+    @torch.no_grad()
+    def process_block(self, block_16k_np):
+        """Process exactly self.block_frame_16k samples at 16 kHz -> returns self.block_frame samples at self.sr."""
+        t0 = time.perf_counter()
+        rms = float(np.sqrt(np.mean(block_16k_np * block_16k_np))) if block_16k_np.size else 0.0
+        chunk_t = torch.from_numpy(block_16k_np.astype(np.float32, copy=False)).to(self.device)
+        self.ring_16k = torch.roll(self.ring_16k, shifts=-self.block_frame_16k)
+        self.ring_16k[-self.block_frame_16k :] = chunk_t
+
+        active = rms >= self.silence_rms
+        if active:
+            self.hang_blocks = 2
+        elif self.hang_blocks > 0:
+            self.hang_blocks -= 1
+            active = True
+
+        if not active:
+            infer_wav = torch.zeros(self.block_frame + self.sola_buffer_frame + self.sola_search_frame, device=self.device)
+        else:
+            eng = self.eng
+            s_alt = eng["semantic_fn"](self.ring_16k.unsqueeze(0))
+            s_alt = s_alt[:, self.ce_dit_diff_frames :]
+            total_frames = self.skip_head_frames + self.return_frames + self.skip_tail_frames - self.ce_dit_diff_frames
+            target_len = torch.LongTensor([int(total_frames / 50.0 * self.sr // self.hop)]).to(self.device)
+            cond = eng["model"].length_regulator(s_alt, ylens=target_len, n_quantizers=3, f0=None)[0]
+            cat_cond = torch.cat([self.prompt_cond, cond], dim=1)
+            dtype = torch.float16 if eng["fp16"] else torch.float32
+            with torch.autocast(device_type=self.device.type, dtype=dtype):
+                vc_mel = eng["model"].cfm.inference(
+                    cat_cond,
+                    torch.LongTensor([cat_cond.size(1)]).to(self.device),
+                    self.mel2,
+                    self.style2,
+                    None,
+                    n_timesteps=self.diffusion_steps,
+                    inference_cfg_rate=self.cfg_rate,
+                )
+                vc_mel = vc_mel[:, :, self.mel2.size(-1) :]
+                vc_wave = eng["vocoder_fn"](vc_mel).squeeze()
+            out_len = self.return_frames * self.sr // 50
+            tail_len = self.skip_tail_frames * self.sr // 50
+            if tail_len > 0:
+                infer_wav = vc_wave[-out_len - tail_len : -tail_len].float()
+            else:
+                infer_wav = vc_wave[-out_len:].float()
+            need = self.block_frame + self.sola_buffer_frame + self.sola_search_frame
+            if infer_wav.numel() < need:
+                infer_wav = F.pad(infer_wav, (0, need - infer_wav.numel()))
+
+        # SOLA phase-aligned overlap-add crossfade
+        conv_in = infer_wav[None, None, : self.sola_buffer_frame + self.sola_search_frame]
+        cor_nom = F.conv1d(conv_in, self.sola_buffer[None, None, :])
+        cor_den = torch.sqrt(
+            F.conv1d(conv_in * conv_in, torch.ones(1, 1, self.sola_buffer_frame, device=self.device)) + 1e-8
+        )
+        score = cor_nom[0, 0] / cor_den[0, 0]
+        if score.numel() > 1:
+            _, idx = torch.max(score, dim=0)
+            offset = int(idx.item())
+        else:
+            offset = 0
+
+        aligned = infer_wav[offset:].clone()
+        aligned[: self.sola_buffer_frame] *= self.fade_in
+        aligned[: self.sola_buffer_frame] += self.sola_buffer * self.fade_out
+        self.sola_buffer.copy_(aligned[self.block_frame : self.block_frame + self.sola_buffer_frame])
+        out_np = aligned[: self.block_frame].clamp(-1.0, 1.0).cpu().numpy()
+        sync_device(self.device)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return out_np, elapsed_ms, active
+
+
+class StreamingAccentConverterV2:
+    """
+    Seed-VC v2 Accent Converter (HuBERT-large BSQ-2048/BSQ-32 + v2 CFM DiT + BigVGAN).
+    - Default (convert_style=False): real-time SOLA streaming using discrete BSQ-2048 content bottleneck.
+    - convert_style=True: AR + CFM prosody/accent conversion (clause/utterance-level, higher latency).
+    """
+
+    def __init__(
+        self,
+        eng,
+        ref_wav_path,
+        block_time=0.36,
+        crossfade_time=0.04,
+        extra_time=0.5,
+        extra_time_ce=1.0,
+        extra_time_right=0.02,
+        diffusion_steps=4,
+        cfg_rate=0.7,
+        intelligibility_cfg_rate=0.0,
+        max_prompt_sec=3.0,
+        silence_db=-45.0,
+        convert_style=False,
+        top_p=0.9,
+        temperature=0.8,
+        repetition_penalty=1.0,
+    ):
+        self.eng = eng
+        self.vc = eng["vc"]
+        self.device = eng["device"]
+        self.dtype = eng["dtype"]
+        self.sr = eng["sr"]
+        self.hop = eng["hop"]
+        self.diffusion_steps = diffusion_steps
+        self.cfg_rates = [float(intelligibility_cfg_rate), float(cfg_rate)]
+        self.convert_style = bool(convert_style)
+        self.top_p = float(top_p)
+        self.temperature = float(temperature)
+        self.repetition_penalty = float(repetition_penalty)
+        self.silence_rms = 10.0 ** (silence_db / 20.0)
+
+        # Frame geometry aligned to 20ms HuBERT-BSQ frames (50 Hz -> 320 samples @ 16kHz)
+        self.zc = self.sr // 50
+        self.block_frame = int(round(block_time * self.sr / self.zc)) * self.zc
+        self.block_frame_16k = 320 * (self.block_frame // self.zc)
+        self.crossfade_frame = int(round(crossfade_time * self.sr / self.zc)) * self.zc
+        self.sola_buffer_frame = min(self.crossfade_frame, 4 * self.zc)
+        self.sola_search_frame = self.zc
+        self.extra_frame = int(round(extra_time * self.sr / self.zc)) * self.zc
+        self.extra_frame_ce = int(round(extra_time_ce * self.sr / self.zc)) * self.zc
+        self.extra_frame_right = int(round(extra_time_right * self.sr / self.zc)) * self.zc
+
+        self.input_len = self.extra_frame_ce + self.crossfade_frame + self.sola_search_frame + self.block_frame + self.extra_frame_right
+        self.input_len_16k = 320 * (self.input_len // self.zc)
+        self.ce_dit_diff_frames = (self.extra_frame_ce - self.extra_frame) // self.zc
+        self.return_frames = (self.block_frame + self.sola_buffer_frame + self.sola_search_frame) // self.zc
+        self.skip_head_frames = self.extra_frame_ce // self.zc
+        self.skip_tail_frames = self.extra_frame_right // self.zc
+
+        self.ring_16k = torch.zeros(self.input_len_16k, dtype=torch.float32, device=self.device)
+        self.sola_buffer = torch.zeros(self.sola_buffer_frame, dtype=torch.float32, device=self.device)
+        self.fade_in = torch.sin(0.5 * np.pi * torch.linspace(0.0, 1.0, self.sola_buffer_frame, device=self.device)) ** 2
+        self.fade_out = 1.0 - self.fade_in
+
+        # Precompute target neutral English prompt conditioning once
+        ref_np, _ = librosa.load(str(ref_wav_path), sr=self.sr, mono=True)
+        ref_np = ref_np[: int(self.sr * max_prompt_sec)].astype(np.float32)
+        ref_t = torch.from_numpy(ref_np).unsqueeze(0).to(self.device)
+        ref_16k = torchaudio.functional.resample(ref_t, self.sr, 16000)
+
+        with torch.no_grad():
+            self.ref_mel = self.vc.mel_fn(ref_t)
+            self.ref_mel_len = self.ref_mel.size(2)
+            with torch.autocast(device_type=self.device.type, dtype=self.dtype):
+                self.ref_wide = self.vc._process_content_features(ref_16k, is_narrow=False)
+                self.ref_style = self.vc.compute_style(ref_16k)
+                self.prompt_cond, _ = self.vc.cfm_length_regulator(
+                    self.ref_wide, ylens=torch.LongTensor([self.ref_mel_len]).to(self.device)
+                )
+                if self.convert_style:
+                    ref_narrow = self.vc._process_content_features(ref_16k, is_narrow=True)
+                    self.tgt_narrow_reduced, _ = self.vc.duration_reduction_func(ref_narrow[0], 1)
+                else:
+                    self.tgt_narrow_reduced = None
+
+        self.hang_blocks = 0
+
+    @property
+    def block_ms(self):
+        return 1000.0 * self.block_frame / self.sr
+
+    @property
+    def algorithmic_latency_ms(self):
+        return 1000.0 * (self.block_frame + self.sola_buffer_frame + self.extra_frame_right) / self.sr
+
+    @torch.no_grad()
+    def process_block(self, block_16k_np):
+        """Real-time SOLA streaming block for v2 CFM-only mode (convert_style=False)."""
+        t0 = time.perf_counter()
+        rms = float(np.sqrt(np.mean(block_16k_np * block_16k_np))) if block_16k_np.size else 0.0
+        chunk_t = torch.from_numpy(block_16k_np.astype(np.float32, copy=False)).to(self.device)
+        self.ring_16k = torch.roll(self.ring_16k, shifts=-self.block_frame_16k)
+        self.ring_16k[-self.block_frame_16k :] = chunk_t
+
+        active = rms >= self.silence_rms
+        if active:
+            self.hang_blocks = 2
+        elif self.hang_blocks > 0:
+            self.hang_blocks -= 1
+            active = True
+
+        if not active:
+            infer_wav = torch.zeros(self.block_frame + self.sola_buffer_frame + self.sola_search_frame, device=self.device)
+        else:
+            with torch.autocast(device_type=self.device.type, dtype=self.dtype):
+                wide = self.vc._process_content_features(self.ring_16k.unsqueeze(0), is_narrow=False)
+                wide = wide[:, self.ce_dit_diff_frames :]
+                total_frames = self.skip_head_frames + self.return_frames + self.skip_tail_frames - self.ce_dit_diff_frames
+                target_len = torch.LongTensor([int(total_frames / 50.0 * self.sr // self.hop)]).to(self.device)
+                cond, _ = self.vc.cfm_length_regulator(wide, ylens=target_len)
+                cat_cond = torch.cat([self.prompt_cond, cond], dim=1)
+                vc_mel = self.vc.cfm.inference(
+                    cat_cond,
+                    torch.LongTensor([cat_cond.size(1)]).to(self.device),
+                    self.ref_mel,
+                    self.ref_style,
+                    self.diffusion_steps,
+                    inference_cfg_rate=self.cfg_rates,
+                )
+            vc_mel = vc_mel[:, :, self.ref_mel_len :]
+            vc_wave = self.vc.vocoder(vc_mel.float()).squeeze()
+
+            out_len = self.return_frames * self.sr // 50
+            tail_len = self.skip_tail_frames * self.sr // 50
+            if tail_len > 0:
+                infer_wav = vc_wave[-out_len - tail_len : -tail_len].float()
+            else:
+                infer_wav = vc_wave[-out_len:].float()
+            need = self.block_frame + self.sola_buffer_frame + self.sola_search_frame
+            if infer_wav.numel() < need:
+                infer_wav = F.pad(infer_wav, (0, need - infer_wav.numel()))
+
+        conv_in = infer_wav[None, None, : self.sola_buffer_frame + self.sola_search_frame]
+        cor_nom = F.conv1d(conv_in, self.sola_buffer[None, None, :])
+        cor_den = torch.sqrt(
+            F.conv1d(conv_in * conv_in, torch.ones(1, 1, self.sola_buffer_frame, device=self.device)) + 1e-8
+        )
+        score = cor_nom[0, 0] / cor_den[0, 0]
+        if score.numel() > 1:
+            _, idx = torch.max(score, dim=0)
+            offset = int(idx.item())
+        else:
+            offset = 0
+
+        aligned = infer_wav[offset:].clone()
+        aligned[: self.sola_buffer_frame] *= self.fade_in
+        aligned[: self.sola_buffer_frame] += self.sola_buffer * self.fade_out
+        self.sola_buffer.copy_(aligned[self.block_frame : self.block_frame + self.sola_buffer_frame])
+        out_np = aligned[: self.block_frame].clamp(-1.0, 1.0).cpu().numpy()
+        sync_device(self.device)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        return out_np, elapsed_ms, active
+
+    @torch.no_grad()
+    def process_utterance_style(self, wav_16k_np):
+        """
+        Full AR + CFM accent/prosody conversion (convert_style=True) on a speech segment or utterance.
+        Returns (out_wave_22k_np, metrics_dict).
+        """
+        t0 = time.perf_counter()
+        wav_16k_t = torch.from_numpy(wav_16k_np.astype(np.float32, copy=False)).unsqueeze(0).to(self.device)
+        src_mel_len = max(1, int(round(len(wav_16k_np) / 16000.0 * self.sr / self.hop)))
+        with torch.autocast(device_type=self.device.type, dtype=self.dtype):
+            src_wide = self.vc._process_content_features(wav_16k_t, is_narrow=False)
+            src_narrow = self.vc._process_content_features(wav_16k_t, is_narrow=True)
+            src_narrow_red, _ = self.vc.duration_reduction_func(src_narrow[0], 1)
+            ar_cond = self.vc.ar_length_regulator(
+                torch.cat([self.tgt_narrow_reduced, src_narrow_red], dim=0)[None]
+            )[0]
+            t_ar0 = time.perf_counter()
+            ar_out = self.vc.ar.generate(
+                ar_cond,
+                self.ref_wide,
+                top_p=self.top_p,
+                temperature=self.temperature,
+                repetition_penalty=self.repetition_penalty,
+            )
+            sync_device(self.device)
+            ar_ms = (time.perf_counter() - t_ar0) * 1000.0
+
+            out_mel_len = max(1, int(src_mel_len / max(1, src_wide.size(-1)) * ar_out.size(-1)))
+            cond, _ = self.vc.cfm_length_regulator(ar_out, ylens=torch.LongTensor([out_mel_len]).to(self.device))
+            cat_cond = torch.cat([self.prompt_cond, cond], dim=1)
+            # For AR+CFM, dual CFG preserves intelligibility much better than single CFG
+            cfg_rates = [max(self.cfg_rates[0], 0.7), self.cfg_rates[1]]
+            t_cfm0 = time.perf_counter()
+            vc_mel = self.vc.cfm.inference(
+                cat_cond,
+                torch.LongTensor([cat_cond.size(1)]).to(self.device),
+                self.ref_mel,
+                self.ref_style,
+                self.diffusion_steps,
+                inference_cfg_rate=cfg_rates,
+            )
+        vc_mel = vc_mel[:, :, self.ref_mel_len :]
+        vc_wave = self.vc.vocoder(vc_mel.float()).squeeze().clamp(-1.0, 1.0).cpu().numpy()
+        sync_device(self.device)
+        cfm_voc_ms = (time.perf_counter() - t_cfm0) * 1000.0
+        total_ms = (time.perf_counter() - t0) * 1000.0
+        return vc_wave, {
+            "arMs": round(ar_ms, 1),
+            "arTokens": int(ar_out.size(-1)),
+            "cfmVocoderMs": round(cfm_voc_ms, 1),
+            "totalMs": round(total_ms, 1),
+        }
+
+
+def make_converter(eng, args):
+    if eng["arch"] == "v2":
+        return StreamingAccentConverterV2(
+            eng,
+            args.ref,
+            block_time=args.block_ms / 1000.0,
+            extra_time=args.extra_time,
+            extra_time_ce=args.extra_ce,
+            diffusion_steps=args.steps,
+            cfg_rate=args.cfg,
+            intelligibility_cfg_rate=args.intelligibility_cfg,
+            convert_style=args.convert_style,
+        )
+    return StreamingAccentConverter(
+        eng,
+        args.ref,
+        block_time=args.block_ms / 1000.0,
+        extra_time=args.extra_time,
+        extra_time_ce=args.extra_ce,
+        diffusion_steps=args.steps,
+        cfg_rate=args.cfg,
+    )
+
+
+def cmd_benchmark(args):
+    device = pick_device()
+    t_load = time.perf_counter()
+    eng = load_engine(
+        args.preset,
+        device,
+        fp16=not args.fp32,
+        lora_path=args.lora,
+        lora_scale=args.lora_scale,
+        convert_style=args.convert_style,
+    )
+    load_sec = time.perf_counter() - t_load
+    conv = make_converter(eng, args)
+
+    wav16, _ = librosa.load(args.input, sr=16000, mono=True)
+    if len(wav16) == 0:
+        print(json.dumps({"ok": False, "error": "Input WAV is empty"}, indent=2))
+        return 1
+
+    # Seed-VC v2 AR+CFM mode (--preset v2-accent --convert-style): utterance/clause-level conversion
+    if eng["arch"] == "v2" and args.convert_style:
+        # Warm-up short 0.6s clip so MPS AR/CFM kernels compile before timing
+        warm_16k = np.random.default_rng(0).standard_normal(int(0.6 * 16000)).astype(np.float32) * 0.05
+        conv.process_utterance_style(warm_16k)
+
+        full_out, stats = conv.process_utterance_style(wav16)
+        if args.output:
+            sf.write(args.output, full_out, conv.sr, subtype="PCM_16")
+        audio_ms = 1000.0 * len(wav16) / 16000.0
+        rtf = stats["totalMs"] / max(1.0, audio_ms)
+        result = {
+            "ok": len(full_out) > 0,
+            "device": str(device),
+            "preset": args.preset,
+            "mode": "v2-ar-cfm-utterance",
+            "convertStyle": True,
+            "sampleRate": conv.sr,
+            "loadSeconds": round(load_sec, 2),
+            "steps": args.steps,
+            "inputDurationMs": round(audio_ms, 1),
+            "outputDurationMs": round(1000.0 * len(full_out) / conv.sr, 1),
+            "arMs": stats["arMs"],
+            "arTokens": stats["arTokens"],
+            "cfmVocoderMs": stats["cfmVocoderMs"],
+            "totalInferMs": stats["totalMs"],
+            "rtf": round(rtf, 3),
+            "realtimeSafe": False,
+            "streamingNote": "AR+CFM convert_style is clause/utterance-buffered (~1.3s+ latency per 1.5s window due to autoregressive decoding); use --preset v2-accent (without --convert-style), fast, or clarity for sub-700ms block streaming.",
+            "lora": eng["lora"],
+            "outputWav": args.output,
+        }
+        print(json.dumps(result, indent=2))
+        return 0 if result["ok"] else 1
+
+    # Warm-up 2 chunks so Metal/MPS kernels are compiled before timing
+    warm = np.random.default_rng(0).standard_normal(conv.block_frame_16k).astype(np.float32) * 0.05
+    for _ in range(2):
+        conv.process_block(warm)
+    conv.ring_16k.zero_()
+    conv.sola_buffer.zero_()
+    conv.hang_blocks = 0
+
+    b16 = conv.block_frame_16k
+    pad = (b16 - (len(wav16) % b16)) % b16
+    if pad:
+        wav16 = np.pad(wav16, (0, pad))
+
+    outs = []
+    active_times = []
+    all_times = []
+    for pos in range(0, len(wav16), b16):
+        out_chunk, ms, active = conv.process_block(wav16[pos : pos + b16])
+        outs.append(out_chunk)
+        all_times.append(ms)
+        if active:
+            active_times.append(ms)
+
+    full_out = np.concatenate(outs) if outs else np.zeros(0, dtype=np.float32)
+    if args.output:
+        sf.write(args.output, full_out, conv.sr, subtype="PCM_16")
+
+    timings = active_times if active_times else all_times
+    mean_ms = float(np.mean(timings)) if timings else 0.0
+    p95_ms = float(np.percentile(timings, 95)) if timings else 0.0
+    max_ms = float(np.max(timings)) if timings else 0.0
+    e2e_ms = conv.algorithmic_latency_ms + mean_ms
+    result = {
+        "ok": len(active_times) > 0 and p95_ms < conv.block_ms,
+        "device": str(device),
+        "preset": args.preset,
+        "sampleRate": conv.sr,
+        "loadSeconds": round(load_sec, 2),
+        "steps": args.steps,
+        "blockMs": round(conv.block_ms, 1),
+        "algorithmicLatencyMs": round(conv.algorithmic_latency_ms, 1),
+        "activeChunks": len(active_times),
+        "totalChunks": len(all_times),
+        "meanInferMs": round(mean_ms, 1),
+        "p95InferMs": round(p95_ms, 1),
+        "maxInferMs": round(max_ms, 1),
+        "rtf": round(mean_ms / conv.block_ms, 3),
+        "estimatedEndToEndLatencyMs": round(e2e_ms, 1),
+        "realtimeSafe": p95_ms < conv.block_ms,
+        "lora": eng["lora"],
+        "outputWav": args.output,
+    }
+    print(json.dumps(result, indent=2))
+    return 0 if result["ok"] else 1
+
+
+def cmd_list_devices():
+    import sounddevice as sd
+
+    out = []
+    for idx, d in enumerate(sd.query_devices()):
+        out.append({
+            "index": idx,
+            "name": d["name"],
+            "inChannels": d["max_input_channels"],
+            "outChannels": d["max_output_channels"],
+            "defaultRate": int(d["default_samplerate"]),
+        })
+    print(json.dumps(out, indent=2))
+    return 0
+
+
+def cmd_live(args):
+    import queue
+    import sounddevice as sd
+
+    if args.convert_style and PRESETS[args.preset]["arch"] != "v2":
+        sys.stderr.write("--convert-style is only supported with --preset v2-accent.\n")
+        return 64
+    if args.convert_style:
+        sys.stderr.write(
+            "Note: --convert-style (AR+CFM) requires ~1.3s+ per clause and is intended for utterance/offline mode; "
+            "falling back to low-latency v2 CFM streaming for live CoreAudio.\n"
+        )
+        args.convert_style = False
+
+    device = pick_device()
+    sys.stderr.write(f"Loading Crisp Live Accent ({args.preset}) on {device}...\n")
+    eng = load_engine(
+        args.preset,
+        device,
+        fp16=not args.fp32,
+        lora_path=args.lora,
+        lora_scale=args.lora_scale,
+        convert_style=False,
+    )
+    if eng["lora"]:
+        sys.stderr.write(
+            f"Merged LoRA adapter ({eng['lora']['mergedLayers']} layers, r={eng['lora']['rank']}, "
+            f"scale={eng['lora']['scale']}) in {eng['lora']['mergeMs']} ms (0.0 ms runtime overhead).\n"
+        )
+    conv = make_converter(eng, args)
+    # Warm-up MPS kernels before opening live stream
+    warm = np.zeros(conv.block_frame_16k, dtype=np.float32) + 0.02
+    for _ in range(2):
+        conv.process_block(warm)
+    conv.ring_16k.zero_()
+    conv.sola_buffer.zero_()
+    conv.hang_blocks = 0
+
+    devices = sd.query_devices()
+
+    def resolve_dev(spec, is_in):
+        if spec is None or spec == "auto":
+            return sd.default.device[0 if is_in else 1]
+        if str(spec).isdigit():
+            return int(spec)
+        for i, d in enumerate(devices):
+            if spec.lower() in d["name"].lower() and d["max_input_channels" if is_in else "max_output_channels"] > 0:
+                return i
+        raise RuntimeError(f"Audio device not found: {spec}")
+
+    in_idx = resolve_dev(args.in_device, True)
+    out_idx = resolve_dev(args.out_device, False)
+    in_info, out_info = devices[in_idx], devices[out_idx]
+    in_sr = int(in_info["default_samplerate"])
+    out_sr = int(out_info["default_samplerate"])
+    in_ch = min(2, int(in_info["max_input_channels"]))
+    out_ch = min(2, int(out_info["max_output_channels"]))
+
+    in_q = queue.Queue(maxsize=8)
+    out_q = queue.Queue(maxsize=8)
+    stop = False
+
+    def halt(_sig, _frame):
+        nonlocal stop
+        stop = True
+
+    signal.signal(signal.SIGINT, halt)
+    signal.signal(signal.SIGTERM, halt)
+
+    in_block = int(round(in_sr * (conv.block_ms / 1000.0)))
+    out_block = int(round(out_sr * (conv.block_ms / 1000.0)))
+
+    def in_cb(indata, frames, _t, _status):
+        mono = indata[:, 0].copy() if indata.shape[1] == 1 else (0.5 * (indata[:, 0] + indata[:, 1])).copy()
+        try:
+            in_q.put_nowait(mono)
+        except queue.Full:
+            pass
+
+    def out_cb(outdata, frames, _t, _status):
+        try:
+            buf = out_q.get_nowait()
+        except queue.Empty:
+            outdata.fill(0.0)
+            return
+        if len(buf) < frames:
+            buf = np.pad(buf, (0, frames - len(buf)))
+        elif len(buf) > frames:
+            buf = buf[:frames]
+        for c in range(outdata.shape[1]):
+            outdata[:, c] = buf
+
+    sys.stderr.write(
+        f"LIVE ACCENT [{args.preset}/{device}]: {in_info['name']} ({in_sr} Hz) -> "
+        f"Seed-VC (~{conv.algorithmic_latency_ms:.0f}ms algo) -> {out_info['name']} ({out_sr} Hz). Ctrl-C stops.\n"
+    )
+    with (
+        sd.InputStream(device=in_idx, channels=in_ch, samplerate=in_sr, blocksize=in_block, dtype="float32", callback=in_cb),
+        sd.OutputStream(device=out_idx, channels=out_ch, samplerate=out_sr, blocksize=out_block, dtype="float32", callback=out_cb),
+    ):
+        while not stop:
+            try:
+                mono_in = in_q.get(timeout=0.2)
+            except queue.Empty:
+                continue
+            chunk_16k = librosa.resample(mono_in, orig_sr=in_sr, target_sr=16000) if in_sr != 16000 else mono_in
+            if len(chunk_16k) < conv.block_frame_16k:
+                chunk_16k = np.pad(chunk_16k, (0, conv.block_frame_16k - len(chunk_16k)))
+            else:
+                chunk_16k = chunk_16k[: conv.block_frame_16k]
+            out_22k, ms, active = conv.process_block(chunk_16k)
+            out_play = librosa.resample(out_22k, orig_sr=conv.sr, target_sr=out_sr) if conv.sr != out_sr else out_22k
+            try:
+                out_q.put_nowait(out_play.astype(np.float32, copy=False))
+            except queue.Full:
+                try:
+                    out_q.get_nowait()
+                except queue.Empty:
+                    pass
+                out_q.put_nowait(out_play.astype(np.float32, copy=False))
+            tag = "ACCENT-LIVE" if active else "quiet"
+            sys.stderr.write(f"\r\033[2KACCENT infer {ms:5.1f} ms / {conv.block_ms:.0f} ms | ~{conv.algorithmic_latency_ms + ms:.0f} ms e2e | {tag}")
+            sys.stderr.flush()
+    sys.stderr.write("\nStopped live accent engine.\n")
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Crisp Live English Accent Improvement Engine")
+    ap.add_argument(
+        "--preset",
+        choices=list(PRESETS.keys()),
+        default="fast",
+        help="fast (XLSR-tiny + HiFT, ~374ms), clarity (Whisper-small + BigVGAN, ~670ms), or v2-accent (HuBERT-BSQ + v2 CFM/AR + BigVGAN)",
+    )
+    ap.add_argument("--ref", default=str(ROOT / "references/neutral-en-us.wav"), help="Target neutral English reference WAV")
+    ap.add_argument("--block-ms", type=float, default=None, help="Streaming chunk size in ms (preset default)")
+    ap.add_argument("--steps", type=int, default=None, help="Diffusion/CFM ODE steps (preset default)")
+    ap.add_argument("--extra-time", type=float, default=None, help="Past DiT context in seconds")
+    ap.add_argument("--extra-ce", type=float, default=None, help="Past content-encoder context in seconds")
+    ap.add_argument("--cfg", type=float, default=0.7, help="CFG guidance rate (or similarity CFG for v2-accent)")
+    ap.add_argument("--intelligibility-cfg", type=float, default=0.0, help="Intelligibility CFG rate for v2-accent (0.0 for fast streaming, 0.7 for dual-CFG)")
+    ap.add_argument("--convert-style", action="store_true", help="Enable Seed-VC v2 AR+CFM accent/prosody conversion (utterance/clause mode; requires --preset v2-accent)")
+    ap.add_argument("--lora", default=None, help="Optional LoRA adapter checkpoint (.pt or .safetensors) merged into DiT at load time (0 ms overhead)")
+    ap.add_argument("--lora-scale", type=float, default=1.0, help="LoRA merge strength multiplier (default: 1.0)")
+    ap.add_argument("--fp32", action="store_true", help="Disable fp16 autocast")
+    ap.add_argument("--benchmark", action="store_true", help="Run chunked streaming benchmark on an input WAV")
+    ap.add_argument("--input", help="Input WAV for --benchmark")
+    ap.add_argument("--output", help="Output converted WAV for --benchmark")
+    ap.add_argument("--list-devices", action="store_true", help="List CoreAudio devices")
+    ap.add_argument("--live", action="store_true", help="Run real-time CoreAudio streaming")
+    ap.add_argument("--in-device", default="BlackHole 16ch", help="Input device name or index for --live")
+    ap.add_argument("--out-device", default="auto", help="Output device name or index for --live")
+    args = ap.parse_args()
+
+    p = PRESETS[args.preset]
+    if args.convert_style and p["arch"] != "v2":
+        ap.error("--convert-style requires --preset v2-accent")
+    if args.block_ms is None:
+        args.block_ms = p["default_block_ms"]
+    if args.steps is None:
+        args.steps = 10 if (p["arch"] == "v2" and args.convert_style) else p["default_steps"]
+    if args.extra_time is None:
+        args.extra_time = p["default_extra"]
+    if args.extra_ce is None:
+        args.extra_ce = p["default_extra_ce"]
+
+    if args.list_devices:
+        sys.exit(cmd_list_devices())
+    if args.benchmark:
+        if not args.input:
+            ap.error("--benchmark requires --input WAV")
+        sys.exit(cmd_benchmark(args))
+    if args.live:
+        sys.exit(cmd_live(args))
+    ap.print_help()
+    sys.exit(64)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" /><title>Crisp Local | Recorder</title
+  ><link rel="stylesheet" href="style.css" />
+  <main>
+    <small>CRISP LOCAL / MEET</small>
+    <h1>Call recorder</h1>
+    <p id="status" role="status">Connecting to this Mac…</p>
+    <p class="hint">Local noise suppression cleans what you hear and both recording tracks while recording. To clean what others hear, select the routed virtual mic in Meet. The recorder alone cannot change Meet’s microphone.</p>
+    <section id="preflight">
+      <label>Speech noise filter<select id="noiseBackend"><option value="werman" selected>Werman · balanced (85% speech gate)</option><option value="werman-gentle">Werman · gentle (50% speech gate)</option><option value="classic">Classic RNNoise · no extra speech gate</option></select></label>
+      <label
+        >Meeting title<input
+          id="title"
+          maxlength="160"
+          placeholder="e.g. Weekly sync"
+      /></label>
+      <label class="check"
+        ><input type="checkbox" id="consent" checked /> By clicking Start, I confirm everyone on this call has agreed to recording.</label
+      >
+      <label class="check"
+        ><input type="checkbox" id="includeMic" /> Also record my selected
+        microphone from the start, even if Meet is muted.</label
+      >
+      <p class="hint">
+        Your recorder mic defaults to <strong>OFF</strong>. It is independent of
+        Meet mute. If you turn it on, turn it off here before any private aside.
+        Use headphones.
+      </p>
+    </section>
+    <div id="levels" hidden>
+      <span>Elapsed <time id="elapsed">0:00</time></span
+      ><label
+        >My mic <meter id="meLevel" min="0" max="100" value="0"></meter></label
+      ><label
+        >Meet audio <meter id="remoteLevel" min="0" max="100" value="0"></meter
+      ></label>
+    </div>
+    <button id="start" disabled>Start recording</button
+    ><button id="stop" disabled>Stop and process</button>
+    <hr />
+    <label
+      >My recording input<select id="device">
+        <option value="">System default microphone</option>
+      </select></label
+    ><button id="devices">Choose microphone…</button
+    ><button id="mic" disabled>Turn my recorder mic ON</button>
+    <p id="transport" role="status"></p>
+    <button id="retry" hidden>Recover saved audio / retry delivery</button>
+    <p class="hint">
+      Keep this window open. The toolbar badge says REC (others only) or MIC
+      (your mic is also live). Press Stop before leaving the call: Meet can
+      leave a call without closing or navigating the tab, and the recorder can
+      stay on.
+    </p>
+  </main>
+  <script src="recorder.js" type="module"></script>
+</html>

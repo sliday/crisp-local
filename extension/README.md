@@ -1,0 +1,15 @@
+# Crisp Local: in-call recording (0.8)
+
+**Start:** In the correct Meet tab, after everyone agrees, click **Record** in the bottom-left widget. It starts that call directly, without pinning an icon, clicking again or choosing a screen. Reopen any Meet document that predates the update between calls. **There is no recorder window to keep open.** No call starts automatically. Do not select any screen or microphone in response to a web page pretending to be the extension.
+
+**While live:** Only incoming meeting audio is saved. The recorder never opens a microphone, listens to the desktop, or captures whole-tab playback. Your own voice is not included, even while unmuted. Filtering affects the saved remote track only; Meet playback stays unchanged. An optional outgoing noise-filter device for Meet is separate and does not record.
+
+**Stop:** Use the widget's Stop before leaving. Saving, delivered audio, pending delivery, and failed capture are different states. Recordings opens a private on-Mac library, not the recorder. Open a session's folder immediately after delivery or the review once processed. Chrome must remain running for an active session. Use the extension options to change the recording filter. Closing options never stops capture. New recording creates another local session and review, not another part in the same file. No pause/resume or cloud meeting bot.
+
+## Architecture
+
+The service worker verifies the sender, current room and top-frame document. A local native signer authorizes the early Meet peer observer for a short-lived start. The private extension relay carries bounded blocks of receiver PCM to the offscreen recorder. The widget does not request tabCapture, screen sharing or global audio. The toolbar uses the same signed and document-bound receiver path as the widget. If admission cannot be verified, it cannot start. The offscreen document owns the encoders, local WASM filters and IndexedDB outbox. Worker suspension does not own or terminate the capture. Tab closure/navigation and end-of-stream stop the session. A transient failure must never be shown as successful delivery. A receiver is audio already delivered by Meet. A local sending track is upstream of Meet mute, so the recorder never reads it or assumes its data was sent. Connection to the Mac uses user-scoped native messaging, not an editable token. Meet does not receive session names, file paths, transcripts, streams, or credentials from the library.
+
+Fresh-machine install: prepare the local helper with Start Crisp.command, then Load unpacked the extension folder in the regular Chrome/Aside profile. Refer to the project [setup](../README.md), [noise guide](../NOISE.md), and [acceptance record](../VALIDATION.md). Only live remote-party listening can establish full Meet routing quality.
+
+**If Record blinks:** open Recordings → Recording diagnostics. Check recorder is read-only and does not request the mic. The newest 80 local start steps include helper, authorization, relay and engine results; no audio, device IDs, room codes, secrets or participant names are in this trace.

@@ -1,0 +1,7 @@
+#!/usr/bin/env node
+(async () => {
+  (await import("./brain.mjs")).smoke();
+})().catch((e) => {
+  console.error(e.message);
+  process.exitCode = 1;
+});

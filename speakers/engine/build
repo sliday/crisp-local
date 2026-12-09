@@ -1,0 +1,7 @@
+#!/bin/bash
+set -euo pipefail
+here=$(cd "$(dirname "$0")" && pwd); mkdir -p "$here/.build"
+if [[ ! -x "$here/.build/extractor" || "$here/main.swift" -nt "$here/.build/extractor" ]]; then
+ tmp=$(mktemp "$here/.build/.engine.XXXXXX"); trap 'rm -f "$tmp"' EXIT
+ /usr/bin/xcrun swiftc -O "$here/main.swift" -framework Foundation -framework CoreML -o "$tmp"; mv -f "$tmp" "$here/.build/extractor"
+fi

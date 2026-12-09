@@ -1,0 +1,24 @@
+#!/bin/bash
+# The ONLY network step in this engine. Downloads model files, never accepts audio.
+set -euo pipefail
+umask 077
+here=$(cd "$(dirname "$0")" && pwd)
+test -s "$here/SHA256SUMS" || { echo "Missing pinned checksum manifest" >&2; exit 65; }
+base="${CRISP_SPEAKER_CACHE:-$HOME/Library/Application Support/CrispLocal/SpeakerModels}"
+rev=f316edbc70d9023a94aaf8965538aba4330dc28e
+model="$base/campplus-v2-$rev"; mkdir -p "$base"
+if [[ ! -d "$model" ]]; then
+ tmp=$(mktemp -d "$base/.setup.XXXXXXXX"); trap 'rm -rf "$tmp"' EXIT
+ for sub in CamPlusPreprocessor_v2.mlmodelc CamPlusPlus_v2.mlmodelc; do
+   mkdir -p "$tmp/$sub/analytics" "$tmp/$sub/weights"
+   for f in analytics/coremldata.bin coremldata.bin metadata.json model.mil weights/weight.bin; do
+     curl --fail --silent --show-error --location --retry 2 --max-time 180 "https://huggingface.co/FluidInference/campplus-coreml/resolve/$rev/$sub/$f" -o "$tmp/$sub/$f" &
+   done
+   wait; for f in analytics/coremldata.bin coremldata.bin metadata.json model.mil weights/weight.bin; do test -s "$tmp/$sub/$f"; done
+ done
+ (cd "$tmp" && /usr/bin/shasum -a 256 -c "$here/SHA256SUMS" >/dev/null)
+ mv "$tmp" "$model"; trap - EXIT
+fi
+(cd "$model" && /usr/bin/shasum -a 256 -c "$here/SHA256SUMS" >/dev/null)
+"$here/build"
+printf 'Offline voice engine ready: %s\n' "$model"

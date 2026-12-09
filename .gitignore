@@ -1,0 +1,52 @@
+# macOS & editor noise
+.DS_Store
+*.swp
+*~
+
+# Local builds & app bundles
+.build/
+.swiftpm/
+Crisp.app/
+__pycache__/
+*.pyc
+*.pyo
+*.o
+*.dSYM/
+
+# Python virtualenvs, caches & downloaded weights
+.venv/
+venv/
+.cache/
+.vendor/
+models/
+weights/
+*.pt
+*.pth
+*.safetensors
+*.onnx
+*.ckpt
+
+# Node & secrets
+node_modules/
+.env
+.env.*
+*.token
+*.pk8
+*.pem
+*.key
+
+# Install-specific generated files & local recordings
+extension/meet-authority.js
+sessions/
+*.webm
+*.wav
+*.m4a
+*.opus
+*.part
+*.aiff
+*.mp3
+*.flac
+*.ogg
+*.pkg
+*.dmg
+artifacts/

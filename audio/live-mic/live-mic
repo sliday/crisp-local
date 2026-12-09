@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+backend=rnnoise
+if [ "${1:-}" = --backend ]; then
+  backend=${2:-}; [ $# -gt 1 ] || { echo 'Missing backend: rnnoise or werman' >&2; exit 64; }; shift 2
+fi
+case "$backend" in
+  rnnoise) make -s -C "$ROOT" all; exec "$ROOT/.build/live-mic" "$@" ;;
+  werman) binary="$ROOT/.build/werman/live-mic"; [ -x "$binary" ] || { echo 'Werman unavailable. Build explicitly with make -C audio/live-mic werman. No fallback.' >&2; exit 1; }; exec "$binary" "$@" ;;
+  *) echo "Unknown backend: $backend (choose rnnoise or werman)" >&2; exit 64 ;;
+esac

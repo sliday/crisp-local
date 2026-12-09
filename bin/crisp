@@ -1,0 +1,8 @@
+#!/bin/sh
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+# Put a working modern Node first; some Homebrew installations have stale dylibs.
+for runtime in "${CRISP_NODE:-node}" "$HOME"/.nvm/versions/node/v2*/bin/node; do
+  if "$runtime" -e 'process.exit(+process.versions.node.split(".")[0] >= 22 ? 0 : 1)' >/dev/null 2>&1; then runtime=$(command -v "$runtime"); export PATH="$(dirname "$runtime"):$PATH:/opt/homebrew/bin:/usr/local/bin:$HOME/.bun/bin:$HOME/.local/bin"; exec "$runtime" "$ROOT/lib/cli.mjs" "$@"; fi
+done
+printf '%s\n' 'Node.js 22+ required. Set CRISP_NODE to the executable.' >&2; exit 1

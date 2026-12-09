@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd -P)
+for runtime in "${CRISP_NODE:-node}" "$HOME"/.nvm/versions/node/v*/bin/node; do
+  if "$runtime" -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 22 ? 0 : 1)' >/dev/null 2>&1; then
+    exec "$runtime" "$ROOT/lib/install-bridge.mjs" "$@"
+  fi
+done
+printf '%s\n' 'A working Node.js 22+ is required. Set CRISP_NODE or install it with nvm.' >&2
+exit 1

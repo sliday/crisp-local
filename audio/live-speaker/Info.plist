@@ -1,0 +1,2 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>CFBundleIdentifier</key><string>local.crisp.live-speaker</string><key>CFBundleName</key><string>Crisp Local Live Speaker</string><key>NSMicrophoneUsageDescription</key><string>Read only BlackHole 16ch call audio and play locally denoised speech on your selected physical output until stopped.</string></dict></plist>

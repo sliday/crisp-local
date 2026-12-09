@@ -1,0 +1,31 @@
+#!/bin/sh
+# Private source build. Never installs plugins, drivers or system-wide files.
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+cd "$ROOT"
+D=.build/werman
+PIN=0b8c03b368ca609247a0cb65b0c8eb651759dd69
+mkdir -p "$D"
+BUNDLE=../../tools/werman/upstream-source.tar.gz
+HASH=42ffa88e14ff6e8a3e95c126bf3f641f47667ca1b2c9a950f994a44381830863
+[ "$(shasum -a 256 "$BUNDLE" | cut -d ' ' -f1)" = "$HASH" ] || { echo 'Missing or incorrect pinned Werman source archive' >&2; exit 1; }
+T=$(mktemp -d "$D/build.XXXXXX"); trap 'rm -rf "$T"' EXIT
+mkdir "$T/src"; tar -xzf "$BUNDLE" -C "$T/src"
+R="$T/src/external/rnnoise"; C="$T/src/src/common"; mkdir "$T/obj"
+for f in celt_lpc denoise kiss_fft nnet nnet_default parse_lpcnet_weights pitch rnn rnnoise_tables rnnoise_data; do
+  xcrun clang -O2 -std=gnu11 -DDISABLE_DEBUG_FLOAT -I"$R/src" -I"$R/include" -c "$R/src/$f.c" -o "$T/obj/$f.o"
+done
+for f in "$C/src/RnNoiseCommonPlugin.cpp" werman/core.cpp; do
+  xcrun clang++ -O2 -std=c++14 -I"$R/include" -I"$C/include" -Iwerman -c "$f" -o "$T/obj/$(basename "$f" .cpp).o"
+done
+for f in src/bridge.c werman/worker.c; do
+  xcrun clang -O2 -std=gnu11 -Wall -Wextra -Werror -DCRISP_WERMAN -Isrc -Iwerman -c "$f" -o "$T/obj/$(basename "$f" .c).o"
+done
+ar rcs "$T/dsp.a" "$T"/obj/*.o
+xcrun clang -O2 -std=gnu11 -Wall -Wextra -Werror -fobjc-arc -DCRISP_WERMAN -Isrc -c src/main.m -o "$T/main.o"
+xcrun clang++ "$T/main.o" "$T/dsp.a" -framework Foundation -framework CoreAudio -framework AVFoundation -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker Info.plist -o "$T/live-mic"
+xcrun clang -O2 -std=gnu11 -Wall -Wextra -Werror -DCRISP_WERMAN -Isrc -Iwerman -c tests/werman-filter.c -o "$T/filter.o"
+xcrun clang++ "$T/filter.o" "$T/dsp.a" -o "$T/filter"
+mkdir -p "$D/notices"; cp werman/notices/* "$D/notices/"
+mv "$T/filter" "$D/filter"; mv "$T/live-mic" "$D/live-mic"
+printf 'Built local Werman %s (private source build; no install).\n' "$PIN"

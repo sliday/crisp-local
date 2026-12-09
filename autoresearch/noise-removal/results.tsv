@@ -1,0 +1,11 @@
+iter	status	score	avg_noise_db	worst_clip	worst_db	speech_corr	sec_voice_db	whisper_db	frame_ms	hypothesis
+0	BASELINE	61.71	46.34	siren-baby	24.74	0.9587	0.18	-0.11	0.700	Stock DeepFilterNet3-v0.5.6 (atten_lim=100, pf_beta=0.02)
+1	DISCARD	47.24	50.73	crowd-chatter	27.12	0.8265	0.24	-0.25	0.735	80 Hz 2nd-order Butterworth HPF before DF3 (IIR phase shift broke cleanCorr guard 0.856 < 0.97)
+2	KEEP	62.74	54.20	siren-baby	24.91	0.9572	0.18	-0.11	0.724	LSNR-guided smooth residual noise suppressor (lsnr<-1dB -> up to -20dB, 160ms hang)
+3	KEEP	78.05	60.37	crowd-chatter	32.04	0.9570	13.20	-0.12	0.734	Add adaptive near-field voice expander (vref*0.34, 220ms hang, floor -24dB) on top of LSNR gate
+4	KEEP	85.88	61.24	crowd-chatter	32.10	0.9556	22.84	-0.14	0.725	Smoothed 40ms RMS envelope + vref*0.42 near-field threshold + ratio^3.5 curve (floor -28dB, 180ms hang)
+5	KEEP	86.25	61.93	crowd-chatter	33.70	0.9531	22.84	-0.14	0.736	Raise DF3 post_filter_beta=0.05 and LSNR knee to +1.0 dB (floor -26dB)
+6	KEEP	87.77	62.45	crowd-chatter	32.66	0.9532	26.40	-0.14	0.723	Restore pf_beta=0.02 + sharpen LSNR knee (+2.5dB, cubic) & near-field curve (vref*0.45, floor -30dB)
+7	DISCARD	87.58	62.67	crowd-chatter	32.65	0.9516	26.58	-0.27	1.558	Cascaded 2-pass DF3 (atten2=22dB): doubled delay/CPU and lowered score (-0.19) & speech corr
+8	KEEP	91.00	63.58	crowd-chatter	40.52	0.9524	26.40	-0.14	0.724	Delay-aligned DF3 input/output reduction-ratio residual detector (df_red>=11.5dB -> smooth -30dB)
+9	KEEP	92.85	64.16	crowd-chatter	44.53	0.9534	26.06	-0.13	0.758	Snappy 0.92 attack + 180ms hang + df_red knee 10.0-18.5dB (floor -34dB): +1.85 score, higher speech corr & 44.5dB crowd floor

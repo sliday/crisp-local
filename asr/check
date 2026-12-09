@@ -1,0 +1,15 @@
+#!/bin/bash
+# Integration smoke test with caller-supplied speech, no network and no private fixtures committed.
+set -euo pipefail
+umask 077
+if (( $# != 1 )); then echo 'Usage: asr/check LOCAL_SPEECH_FILE' >&2; exit 64; fi
+root=$(cd "$(dirname "$0")" && pwd)
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/crisp-asr-test.XXXXXXXX"); trap 'rm -rf "$tmp"' EXIT
+"$root/transcribe" "$1" "$tmp/result.json"
+# jq checks only structure/times; does not print private words.
+jq -e 'type == "array" and length > 0 and all(.[]; (.text|type) == "string" and (.text|length) > 0 and (.start|type) == "number" and (.end|type) == "number" and .start >= 0 and .end >= .start) and ([.[].start] == ([.[].start] | sort))' "$tmp/result.json" >/dev/null
+[[ $(stat -f '%Lp' "$tmp/result.json") == 600 ]]
+if CRISP_PARAKEET_MODEL="$tmp/no-model" "$root/transcribe" "$1" "$tmp/unexpected.json" 2>/dev/null; then exit 1; fi
+[[ ! -e "$tmp/unexpected.json" ]]
+echo 'PASS: nonempty timestamped segments, nondecreasing start times, private output, no fallback on missing model.'
