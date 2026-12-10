@@ -21,11 +21,34 @@ function recordingRow(x,date){
   const badge=el('span','badge '+(x.partial||attention?'warn':completed&&x.review?'ok':''),x.partial?'Partial recording':state);
   states.append(badge); if(x.partial)states.append(el('span','note',state));
   const actions=el('div','actions');
-  for(const [kind,text] of [...(x.review?[['review','Open review']]:[]),['folder','Show in Finder']]){
-    const btn=el('button',kind==='review'?'primary':'',text); btn.type='button';
-    btn.setAttribute('aria-label',text+' for '+name+(valid?', '+date.toLocaleString():''));
-    btn.onclick=()=>bridge({op:'open-item',id:x.id,kind}).catch(e=>set(e.message)); actions.append(btn);
+  function renderDefaultActions(){
+    const buttons=[];
+    for(const [kind,text] of [...(x.review?[['review','Open review']]:[]),['folder','Show in Finder']]){
+      const btn=el('button',kind==='review'?'primary':'',text); btn.type='button';
+      btn.setAttribute('aria-label',text+' for '+name+(valid?', '+date.toLocaleString():''));
+      btn.onclick=()=>bridge({op:'open-item',id:x.id,kind}).catch(e=>set(e.message)); buttons.push(btn);
+    }
+    if(x.state!=='recording'&&x.state!=='processing'){
+      const del=el('button','danger-ghost','Delete'); del.type='button';
+      del.setAttribute('aria-label','Delete '+name+(valid?', '+date.toLocaleString():''));
+      del.onclick=()=>{
+        const confirmBtn=el('button','danger','Confirm delete'); confirmBtn.type='button';
+        const cancelBtn=el('button','','Cancel'); cancelBtn.type='button';
+        const timer=typeof setTimeout==='function'?setTimeout(()=>renderDefaultActions(),6000):null;
+        cancelBtn.onclick=()=>{if(timer)clearTimeout(timer);renderDefaultActions();};
+        confirmBtn.onclick=async()=>{
+          if(timer)clearTimeout(timer);
+          confirmBtn.disabled=true; cancelBtn.disabled=true;
+          try{await bridge({op:'delete-item',id:x.id});set('Deleted recording.');await refresh();}
+          catch(e){set(e.message);renderDefaultActions();}
+        };
+        actions.replaceChildren(confirmBtn,cancelBtn);
+      };
+      buttons.push(del);
+    }
+    actions.replaceChildren(...buttons);
   }
+  renderDefaultActions();
   row.append(time,identity,states,actions);return row;
 }
 async function refresh(){

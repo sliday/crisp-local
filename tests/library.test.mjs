@@ -10,7 +10,7 @@ import http from 'node:http';
 
 const tmp = await fs.mkdtemp(path.join(os.tmpdir(),'crisp-library-'));
 process.env.CRISP_HOME = path.join(tmp,"private #1's 100% ? home");
-const {library,showLocal,searchLibrary,openTurn} = await import('../lib/library.mjs');
+const {library,showLocal,deleteLocal,searchLibrary,openTurn} = await import('../lib/library.mjs');
 const {init,create,meta,save,dir} = await import('../lib/store.mjs');
 const {writePlayer} = await import('../lib/player.mjs');
 const {serveNative,encode} = await import('../lib/native-bridge.mjs');
@@ -118,4 +118,28 @@ test('native search/open-turn are origin-gated and do not contact the receiver o
   assert.deepEqual(await send({op:'open-turn',id:m.id,index:2}),{error:'This transcript turn is not ready to open.'});
   assert.deepEqual(await send({op:'search',query:{}}),{error:'Local recording search unavailable.'});
   assert.deepEqual(paths,[]);
+});
+
+test('deleteLocal and native delete-item remove only verified inactive UUID folders and reject symlinks or active calls',async()=>{
+  await init();
+  const active=await create('Live call');
+  const stale=await create('Empty test');
+  await save({...stale,state:'needs_attention'});
+  const outside=path.join(tmp,'outside-keep'); await fs.mkdir(outside);
+  const alias=randomUUID(); await fs.symlink(outside,dir(alias),'dir');
+
+  await assert.rejects(deleteLocal(active.id)); // active recording protected
+  await assert.rejects(deleteLocal(alias)); // symlink rejected
+  await assert.rejects(deleteLocal('../'+stale.id)); // traversal rejected
+  assert.ok((await fs.stat(outside)).isDirectory());
+
+  const origin=`chrome-extension://${'a'.repeat(32)}/`;
+  async function send(req,caller=origin){const replies=[]; await serveNative({expected:origin,origin:caller,input:Readable.from([encode(req)]),connect:()=>{throw Error('no net');},
+    output:new Writable({write(b,_,done){replies.push(JSON.parse(b.subarray(4))); done();}})});return replies[0];}
+
+  assert.deepEqual(await send({op:'delete-item',id:stale.id},origin+'x'),{error:'Extension origin denied.'});
+  assert.deepEqual(await send({op:'delete-item',id:stale.id,extra:1}),{error:'Unsupported native request.'});
+  assert.deepEqual(await send({op:'delete-item',id:active.id}),{error:'This local recording cannot be deleted right now.'});
+  assert.deepEqual(await send({op:'delete-item',id:stale.id}),{ok:true,id:stale.id});
+  assert.deepEqual((await library()).map(x=>x.id),[active.id]);
 });

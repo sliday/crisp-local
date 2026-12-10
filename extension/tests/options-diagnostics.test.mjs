@@ -120,9 +120,18 @@ test('library keeps sessions separate, names imports faithfully, and gates revie
   assert.equal(b.children[2].children[0].textContent,'Partial recording');
   assert.equal(d.children[2].children[0].className,'badge ok');assert.equal(d.children[2].children[0].textContent,'Saved to private brain');
   assert.equal(e.children[2].children[0].className,'badge warn');assert.equal(e.children[2].children[0].textContent,'Review unavailable');
-  assert.deepEqual(a.children[3].children.map(n=>n.textContent),['Show in Finder']);
-  assert.deepEqual(b.children[3].children.map(n=>n.textContent),['Open review','Show in Finder']);
+  assert.deepEqual(a.children[3].children.map(n=>n.textContent),['Show in Finder','Delete']);
+  assert.deepEqual(b.children[3].children.map(n=>n.textContent),['Open review','Show in Finder','Delete']);
   await b.children[3].children[0].onclick();assert.deepEqual(f.native,['library','open-item']);
+  // Two-step inline delete confirmation sends delete-item only after Confirm delete.
+  a.children[3].children[1].onclick();
+  assert.deepEqual(a.children[3].children.map(n=>n.textContent),['Confirm delete','Cancel']);
+  a.children[3].children[1].onclick(); // Cancel restores buttons without native call
+  assert.deepEqual(a.children[3].children.map(n=>n.textContent),['Show in Finder','Delete']);
+  assert.deepEqual(f.native,['library','open-item']);
+  a.children[3].children[1].onclick();
+  await a.children[3].children[0].onclick();
+  assert.deepEqual(f.native,['library','open-item','delete-item','library']);
 });
 
 test('noise filter guards invalid values and reports save confirmation or failure', async () => {
