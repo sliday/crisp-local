@@ -350,6 +350,7 @@ class StreamingAccentConverter:
         cfg_rate=0.7,
         max_prompt_sec=3.0,
         silence_db=-45.0,
+        voice_preserve=0.80,
     ):
         self.eng = eng
         self.device = eng["device"]
@@ -358,6 +359,9 @@ class StreamingAccentConverter:
         self.diffusion_steps = diffusion_steps
         self.cfg_rate = cfg_rate
         self.silence_rms = 10.0 ** (silence_db / 20.0)
+        self.voice_preserve = max(0.0, min(1.0, float(voice_preserve)))
+        self._caller_style = None
+        self._caller_active_blocks = 0
 
         # Frame geometry aligned to 20ms semantic frames (50 Hz -> 320 samples @ 16kHz)
         self.zc = self.sr // 50
@@ -426,6 +430,27 @@ class StreamingAccentConverter:
             infer_wav = torch.zeros(self.block_frame + self.sola_buffer_frame + self.sola_search_frame, device=self.device)
         else:
             eng = self.eng
+            style_cond = self.style2
+            if self.voice_preserve > 0.0:
+                self._caller_active_blocks += 1
+                # Update caller's own CAMPPlus speaker timbre every few active blocks once >=0.7s speech collected
+                if self._caller_active_blocks >= 3 and (self._caller_style is None or self._caller_active_blocks % 6 == 0):
+                    try:
+                        tail_16k = self.ring_16k[-min(self.ring_16k.numel(), 24000) :]
+                        if float(torch.sqrt(torch.mean(tail_16k * tail_16k))) >= self.silence_rms:
+                            fb = torchaudio.compliance.kaldi.fbank(tail_16k.unsqueeze(0), num_mel_bins=80, dither=0, sample_frequency=16000)
+                            fb = fb - fb.mean(dim=0, keepdim=True)
+                            emb = eng["campplus"](fb.unsqueeze(0))
+                            if self._caller_style is None:
+                                self._caller_style = emb
+                            else:
+                                self._caller_style = 0.75 * self._caller_style + 0.25 * emb
+                    except Exception:
+                        pass
+                if self._caller_style is not None:
+                    w = self.voice_preserve
+                    blended = w * F.normalize(self._caller_style, dim=-1) + (1.0 - w) * F.normalize(self.style2, dim=-1)
+                    style_cond = F.normalize(blended, dim=-1) * self.style2.norm(dim=-1, keepdim=True)
             s_alt = eng["semantic_fn"](self.ring_16k.unsqueeze(0))
             s_alt = s_alt[:, self.ce_dit_diff_frames :]
             total_frames = self.skip_head_frames + self.return_frames + self.skip_tail_frames - self.ce_dit_diff_frames
@@ -438,7 +463,7 @@ class StreamingAccentConverter:
                     cat_cond,
                     torch.LongTensor([cat_cond.size(1)]).to(self.device),
                     self.mel2,
-                    self.style2,
+                    style_cond,
                     None,
                     n_timesteps=self.diffusion_steps,
                     inference_cfg_rate=self.cfg_rate,
@@ -503,6 +528,7 @@ class StreamingAccentConverterV2:
         top_p=0.9,
         temperature=0.8,
         repetition_penalty=1.0,
+        voice_preserve=0.80,
     ):
         self.eng = eng
         self.vc = eng["vc"]
@@ -517,6 +543,9 @@ class StreamingAccentConverterV2:
         self.temperature = float(temperature)
         self.repetition_penalty = float(repetition_penalty)
         self.silence_rms = 10.0 ** (silence_db / 20.0)
+        self.voice_preserve = max(0.0, min(1.0, float(voice_preserve)))
+        self._caller_style = None
+        self._caller_active_blocks = 0
 
         # Frame geometry aligned to 20ms HuBERT-BSQ frames (50 Hz -> 320 samples @ 16kHz)
         self.zc = self.sr // 50
@@ -591,6 +620,26 @@ class StreamingAccentConverterV2:
         if not active:
             infer_wav = torch.zeros(self.block_frame + self.sola_buffer_frame + self.sola_search_frame, device=self.device)
         else:
+            style_cond = self.ref_style
+            if self.voice_preserve > 0.0:
+                self._caller_active_blocks += 1
+                if self._caller_active_blocks >= 2 and (self._caller_style is None or self._caller_active_blocks % 5 == 0):
+                    try:
+                        tail_16k = self.ring_16k[-min(self.ring_16k.numel(), 24000) :]
+                        if float(torch.sqrt(torch.mean(tail_16k * tail_16k))) >= self.silence_rms:
+                            with torch.autocast(device_type=self.device.type, dtype=self.dtype):
+                                emb = self.vc.compute_style(tail_16k.unsqueeze(0))
+                            if self._caller_style is None:
+                                self._caller_style = emb.float()
+                            else:
+                                self._caller_style = 0.75 * self._caller_style + 0.25 * emb.float()
+                    except Exception:
+                        pass
+                if self._caller_style is not None:
+                    w = self.voice_preserve
+                    ref_f = self.ref_style.float()
+                    blended = w * F.normalize(self._caller_style, dim=-1) + (1.0 - w) * F.normalize(ref_f, dim=-1)
+                    style_cond = (F.normalize(blended, dim=-1) * ref_f.norm(dim=-1, keepdim=True)).to(self.ref_style.dtype)
             with torch.autocast(device_type=self.device.type, dtype=self.dtype):
                 wide = self.vc._process_content_features(self.ring_16k.unsqueeze(0), is_narrow=False)
                 wide = wide[:, self.ce_dit_diff_frames :]
@@ -602,7 +651,7 @@ class StreamingAccentConverterV2:
                     cat_cond,
                     torch.LongTensor([cat_cond.size(1)]).to(self.device),
                     self.ref_mel,
-                    self.ref_style,
+                    style_cond,
                     self.diffusion_steps,
                     inference_cfg_rate=self.cfg_rates,
                 )
@@ -706,6 +755,7 @@ def make_converter(eng, args):
             cfg_rate=args.cfg,
             intelligibility_cfg_rate=args.intelligibility_cfg,
             convert_style=args.convert_style,
+            voice_preserve=args.voice_preserve,
         )
     return StreamingAccentConverter(
         eng,
@@ -715,6 +765,7 @@ def make_converter(eng, args):
         extra_time_ce=args.extra_ce,
         diffusion_steps=args.steps,
         cfg_rate=args.cfg,
+        voice_preserve=args.voice_preserve,
     )
 
 
@@ -845,8 +896,96 @@ def cmd_list_devices():
 
 
 def cmd_live(args):
-    import queue
+    from collections import deque
+    import threading
     import sounddevice as sd
+    from scipy import signal as sp_signal
+
+    class _SampleFifo:
+        """Sample-accurate mono float32 FIFO decoupling CoreAudio HAL callbacks from Seed-VC blocks."""
+
+        def __init__(self, max_samples, preroll_samples=0):
+            self.max_samples = int(max_samples)
+            self.preroll_samples = int(max(0, preroll_samples))
+            self._primed = self.preroll_samples == 0
+            self._fade_in = False
+            self._chunks = deque()
+            self._total = 0
+            self._lock = threading.Lock()
+            self._cv = threading.Condition(self._lock)
+
+        def push(self, arr):
+            if arr.size == 0:
+                return
+            buf = np.ascontiguousarray(arr, dtype=np.float32)
+            with self._cv:
+                self._chunks.append(buf)
+                self._total += buf.size
+                if not self._primed and self._total >= self.preroll_samples:
+                    self._primed = True
+                    self._fade_in = True
+                if self._total > self.max_samples:
+                    excess = self._total - max(self.preroll_samples, self.max_samples // 2)
+                    while excess > 0 and self._chunks:
+                        head = self._chunks[0]
+                        if head.size <= excess:
+                            self._chunks.popleft()
+                            self._total -= head.size
+                            excess -= head.size
+                        else:
+                            self._chunks[0] = head[excess:]
+                            self._total -= excess
+                            excess = 0
+                self._cv.notify()
+
+        def _take_locked(self, n):
+            out = np.empty(n, dtype=np.float32)
+            pos = 0
+            while pos < n:
+                head = self._chunks[0]
+                need = n - pos
+                if head.size <= need:
+                    out[pos : pos + head.size] = head
+                    pos += head.size
+                    self._chunks.popleft()
+                else:
+                    out[pos:] = head[:need]
+                    self._chunks[0] = head[need:]
+                    pos += need
+            self._total -= n
+            return out
+
+        def pop_wait(self, n, timeout=0.15):
+            deadline = time.monotonic() + timeout
+            with self._cv:
+                while self._total < n:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        return None
+                    self._cv.wait(timeout=rem)
+                return self._take_locked(n)
+
+        def pop_nowait_padded(self, n):
+            with self._lock:
+                if not self._primed or self._total == 0:
+                    if self._primed and self.preroll_samples > 0:
+                        self._primed = False
+                    return np.zeros(n, dtype=np.float32)
+                avail = min(n, self._total)
+                data = self._take_locked(avail)
+                if self._fade_in:
+                    fn = min(avail, 128)
+                    if fn > 1:
+                        data[:fn] *= np.linspace(0.0, 1.0, fn, dtype=np.float32)
+                    self._fade_in = False
+                if avail < n:
+                    fn = min(avail, 64)
+                    if fn > 1:
+                        data[avail - fn : avail] *= np.linspace(1.0, 0.0, fn, dtype=np.float32)
+                    if self.preroll_samples > 0:
+                        self._primed = False
+                    return np.pad(data, (0, n - avail))
+                return data
 
     if args.convert_style and PRESETS[args.preset]["arch"] != "v2":
         sys.stderr.write("--convert-style is only supported with --preset v2-accent.\n")
@@ -881,6 +1020,8 @@ def cmd_live(args):
     conv.ring_16k.zero_()
     conv.sola_buffer.zero_()
     conv.hang_blocks = 0
+    conv._caller_style = None
+    conv._caller_active_blocks = 0
 
     devices = sd.query_devices()
 
@@ -897,13 +1038,16 @@ def cmd_live(args):
     in_idx = resolve_dev(args.in_device, True)
     out_idx = resolve_dev(args.out_device, False)
     in_info, out_info = devices[in_idx], devices[out_idx]
-    in_sr = int(in_info["default_samplerate"])
-    out_sr = int(out_info["default_samplerate"])
+    in_sr = int(round(in_info["default_samplerate"]))
+    out_sr = int(round(out_info["default_samplerate"]))
     in_ch = min(2, int(in_info["max_input_channels"]))
     out_ch = min(2, int(out_info["max_output_channels"]))
 
-    in_q = queue.Queue(maxsize=8)
-    out_q = queue.Queue(maxsize=8)
+    # Exact sample count per Seed-VC block at each stream's actual sample rate
+    in_block = int(round(in_sr * (conv.block_ms / 1000.0)))
+    out_block = int(round(out_sr * (conv.block_ms / 1000.0)))
+    in_fifo = _SampleFifo(max_samples=max(in_block * 4, int(in_sr * 1.5)))
+    out_fifo = _SampleFifo(max_samples=max(out_block * 4, int(out_sr * 1.5)), preroll_samples=int(out_sr * 0.06))
     stop = False
 
     def halt(_sig, _frame):
@@ -913,57 +1057,49 @@ def cmd_live(args):
     signal.signal(signal.SIGINT, halt)
     signal.signal(signal.SIGTERM, halt)
 
-    in_block = int(round(in_sr * (conv.block_ms / 1000.0)))
-    out_block = int(round(out_sr * (conv.block_ms / 1000.0)))
-
-    def in_cb(indata, frames, _t, _status):
-        mono = indata[:, 0].copy() if indata.shape[1] == 1 else (0.5 * (indata[:, 0] + indata[:, 1])).copy()
-        try:
-            in_q.put_nowait(mono)
-        except queue.Full:
-            pass
+    def in_cb(indata, _frames, _t, _status):
+        mono = indata[:, 0] if indata.shape[1] == 1 else (0.5 * (indata[:, 0] + indata[:, 1]))
+        in_fifo.push(mono)
 
     def out_cb(outdata, frames, _t, _status):
-        try:
-            buf = out_q.get_nowait()
-        except queue.Empty:
-            outdata.fill(0.0)
-            return
-        if len(buf) < frames:
-            buf = np.pad(buf, (0, frames - len(buf)))
-        elif len(buf) > frames:
-            buf = buf[:frames]
+        buf = out_fifo.pop_nowait_padded(frames)
         for c in range(outdata.shape[1]):
             outdata[:, c] = buf
 
-    sys.stderr.write(
-        f"LIVE ACCENT [{args.preset}/{device}]: {in_info['name']} ({in_sr} Hz) -> "
-        f"Seed-VC (~{conv.algorithmic_latency_ms:.0f}ms algo) -> {out_info['name']} ({out_sr} Hz). Ctrl-C stops.\n"
-    )
+    # Use native CoreAudio HAL blocksize (0) so Bluetooth/AirPods never clamp/truncate blocks
     with (
-        sd.InputStream(device=in_idx, channels=in_ch, samplerate=in_sr, blocksize=in_block, dtype="float32", callback=in_cb),
-        sd.OutputStream(device=out_idx, channels=out_ch, samplerate=out_sr, blocksize=out_block, dtype="float32", callback=out_cb),
+        sd.InputStream(device=in_idx, channels=in_ch, samplerate=in_sr, blocksize=0, dtype="float32", callback=in_cb) as in_stream,
+        sd.OutputStream(device=out_idx, channels=out_ch, samplerate=out_sr, blocksize=0, dtype="float32", callback=out_cb) as out_stream,
     ):
+        actual_in_sr = int(round(in_stream.samplerate))
+        actual_out_sr = int(round(out_stream.samplerate))
+        in_block = int(round(actual_in_sr * (conv.block_ms / 1000.0)))
+        out_block = int(round(actual_out_sr * (conv.block_ms / 1000.0)))
+        sys.stderr.write(
+            f"LIVE ACCENT [{args.preset}/{device}]: {in_info['name']} ({actual_in_sr} Hz) -> "
+            f"Seed-VC ({conv.sr} Hz, voice_preserve={conv.voice_preserve:.2f}, ~{conv.algorithmic_latency_ms:.0f}ms algo) -> "
+            f"{out_info['name']} ({actual_out_sr} Hz). Ctrl-C stops.\n"
+        )
         while not stop:
-            try:
-                mono_in = in_q.get(timeout=0.2)
-            except queue.Empty:
+            mono_in = in_fifo.pop_wait(in_block, timeout=0.15)
+            if mono_in is None:
                 continue
-            chunk_16k = librosa.resample(mono_in, orig_sr=in_sr, target_sr=16000) if in_sr != 16000 else mono_in
+            if actual_in_sr != 16000:
+                chunk_16k = sp_signal.resample_poly(mono_in, 16000, actual_in_sr).astype(np.float32)
+            else:
+                chunk_16k = mono_in
             if len(chunk_16k) < conv.block_frame_16k:
                 chunk_16k = np.pad(chunk_16k, (0, conv.block_frame_16k - len(chunk_16k)))
-            else:
+            elif len(chunk_16k) > conv.block_frame_16k:
                 chunk_16k = chunk_16k[: conv.block_frame_16k]
-            out_22k, ms, active = conv.process_block(chunk_16k)
-            out_play = librosa.resample(out_22k, orig_sr=conv.sr, target_sr=out_sr) if conv.sr != out_sr else out_22k
-            try:
-                out_q.put_nowait(out_play.astype(np.float32, copy=False))
-            except queue.Full:
-                try:
-                    out_q.get_nowait()
-                except queue.Empty:
-                    pass
-                out_q.put_nowait(out_play.astype(np.float32, copy=False))
+            out_model, ms, active = conv.process_block(chunk_16k)
+            if conv.sr != actual_out_sr:
+                import math
+                g = math.gcd(actual_out_sr, conv.sr)
+                out_play = sp_signal.resample_poly(out_model, actual_out_sr // g, conv.sr // g).astype(np.float32)
+            else:
+                out_play = out_model.astype(np.float32, copy=False)
+            out_fifo.push(out_play)
             tag = "ACCENT-LIVE" if active else "quiet"
             sys.stderr.write(f"\r\033[2KACCENT infer {ms:5.1f} ms / {conv.block_ms:.0f} ms | ~{conv.algorithmic_latency_ms + ms:.0f} ms e2e | {tag}")
             sys.stderr.flush()
@@ -985,6 +1121,7 @@ def main():
     ap.add_argument("--extra-time", type=float, default=None, help="Past DiT context in seconds")
     ap.add_argument("--extra-ce", type=float, default=None, help="Past content-encoder context in seconds")
     ap.add_argument("--cfg", type=float, default=0.7, help="CFG guidance rate (or similarity CFG for v2-accent)")
+    ap.add_argument("--voice-preserve", type=float, default=0.80, help="Caller speaker-timbre preservation blend (0.0=reference voice, 0.80=preserve caller voice while softening accent)")
     ap.add_argument("--intelligibility-cfg", type=float, default=0.0, help="Intelligibility CFG rate for v2-accent (0.0 for fast streaming, 0.7 for dual-CFG)")
     ap.add_argument("--convert-style", action="store_true", help="Enable Seed-VC v2 AR+CFM accent/prosody conversion (utterance/clause mode; requires --preset v2-accent)")
     ap.add_argument("--lora", default=None, help="Optional LoRA adapter checkpoint (.pt or .safetensors) merged into DiT at load time (0 ms overhead)")

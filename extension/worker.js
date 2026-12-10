@@ -5,6 +5,17 @@
 const enginePath = 'background-recorder.html';
 const engineURL = chrome.runtime.getURL(enginePath);
 const roomOf = url => /^https:\/\/meet\.google\.com\/([a-z]{3}-[a-z]{4}-[a-z]{3})\/?(?:[?#].*)?$/.exec(url || '')?.[1] || null;
+const cleanMeetingTitle = (raw, room) => {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw
+    .replace(/[\x00-\x1f\x7f]+/g, ' ')
+    .replace(/^\s*(?:Google\s+)?Meet\s*[-–—:|•·]\s*/i, '')
+    .replace(/\s*[-–—:|•·]\s*(?:Google\s+)?Meet\s*$/i, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned || /^(?:google\s+)?meet$/i.test(cleaned) || (room && cleaned.toLowerCase() === room.toLowerCase())) return '';
+  return cleaned.slice(0, 120);
+};
 const validTab = id => Number.isSafeInteger(id) && id >= 0;
 const bound = (a, b) => a && a.tabId === b.tabId && a.room === b.room;
 const idle = () => ({phase:'idle', mic:false, elapsed:0});
@@ -173,6 +184,8 @@ async function admission(t) {
   if (answer?.room !== t.room || answer.capturePolicy !== capturePolicy || typeof answer.includeMic !== 'boolean') throw Error('Current widget admission not confirmed');
   if (typeof t.includeMic === 'boolean' && answer.includeMic !== t.includeMic) throw Error('Mic choice changed during start');
   t.includeMic = answer.includeMic;
+  const mt = cleanMeetingTitle(tab.title, t.room);
+  if (mt) t.meetingTitle = mt;
   return answer;
 }
 function displayState(r, t) {
@@ -261,7 +274,7 @@ async function start(t, toolbar) {
     check(); attempt.sent = true;
     const noiseBackend = ['werman','werman-gentle','classic'].includes(settings.noiseBackend) ? settings.noiseBackend : 'werman';
     failedAt = 'engine-no-reply'; detail = genericFailure; trace('engine-start');
-    const command = engine('start',t,{streamId,token:bearer,includeMic:t.includeMic === true,noiseBackend,deviceId:'',mode:'meet-inbound',capturePolicy});
+    const command = engine('start',t,{streamId,token:bearer,includeMic:t.includeMic === true,noiseBackend,deviceId:'',mode:'meet-inbound',capturePolicy,...(t.meetingTitle ? {meetingTitle:t.meetingTitle} : {})});
     attempt.handoff = false; flushTrace();
     const r = await command;
     attempt.replied = true;

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { cleanTranscript, mergeCleanedBatch } from '../lib/cleanup.mjs';
+import { cleanTranscript, mergeCleanedBatch, suggestTitle } from '../lib/cleanup.mjs';
 import { makePlayer } from '../lib/player.mjs';
 
 test('mergeCleanedBatch preserves verbatim text, maps ids strictly, and rejects runaway or empty hallucinations', () => {
@@ -88,4 +88,31 @@ test('player embeds both verbatim ASR text and cleanText with Cleaned/Original t
   assert.match(html, /"text":"uh we checked war duty"/);
   assert.match(html, /"cleanText":"We checked GuardDuty\."/);
   assert.match(html, /"cleanupModel":"gemma4:e4b-mlx"/);
+});
+
+test('suggestTitle returns concise local Ollama title and rejects generic/code-only fallbacks', async () => {
+  const segs = [
+    { start: 0, end: 4, speaker: 'Me', text: 'Let us review the Q3 migration timeline and database cutover plan.' },
+    { start: 4, end: 9, speaker: 'Remote', text: 'Sounds good, we should verify backups before Friday.' },
+  ];
+  const ok = await suggestTitle(segs, {
+    model: 'gemma4:e4b-mlx',
+    verify: false,
+    chat: async () => ({ message: { content: JSON.stringify({ title: '"Q3 Database Migration Plan."' }) } }),
+  });
+  assert.equal(ok, 'Q3 Database Migration Plan');
+
+  const empty = await suggestTitle([], {
+    model: 'gemma4:e4b-mlx',
+    verify: false,
+    chat: async () => { throw Error('should not call chat on empty transcript'); },
+  });
+  assert.equal(empty, '');
+
+  const bad = await suggestTitle(segs, {
+    model: 'gemma4:e4b-mlx',
+    verify: false,
+    chat: async () => ({ message: { content: JSON.stringify({ title: 'Meet abc-defg-hij' }) } }),
+  });
+  assert.equal(bad, '');
 });

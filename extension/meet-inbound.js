@@ -43,7 +43,7 @@
   function finish(s, error) {
     if (session !== s) return;
     session = null;
-    clearInterval(s.timer); clearTimeout(s.deadline);
+    clearInterval(s.timer); clearTimeout(s.deadline); clearInterval(s.mixTimer);
     if (error) safe(() => send(s,{type:'error',error}));
     s.port.onmessage = s.port.onmessageerror = null;
     safe(() => s.port.close());
@@ -51,15 +51,122 @@
     s.watched.clear();
     for (const [track, v] of s.sources) detach(track,v);
     s.sources.clear();
-    if (s.reader) { const r = s.reader; s.reader = null; safe(() => { void r.cancel().catch(() => {}); }); }
-    if (s.destTrack) { safe(() => s.destTrack.stop()); s.destTrack = null; }
     if (s.tap) { s.tap.onaudioprocess = null; safe(() => s.tap.disconnect()); }
     if (s.ctx) { s.ctx.onstatechange = null; safe(() => { void s.ctx.close().catch(() => {}); }); }
   }
   function unwatch(pc,fn) {
     for (const type of ['track','connectionstatechange','signalingstatechange']) pc.removeEventListener(type,fn);
   }
-  function detach(track,v) { track.removeEventListener('ended',v.change); safe(() => v.node.disconnect()); }
+  function detach(track,v) {
+    track.removeEventListener('ended',v.change);
+    if (v.reader) { const r = v.reader; v.reader = null; v.closed = true; safe(() => { void r.cancel().catch(() => {}); }); }
+    if (v.node) safe(() => v.node.disconnect());
+  }
+  function copyAudioFrameMono48k(frame) {
+    const n = frame.numberOfFrames, ch = frame.numberOfChannels, sr = frame.sampleRate;
+    if (!Number.isInteger(n) || n < 1 || !Number.isInteger(ch) || ch < 1 || !Number.isFinite(sr) || sr < 8000 || sr > 192000) return null;
+    let mono;
+    try {
+      mono = new Float32Array(n);
+      frame.copyTo(mono, {planeIndex:0, format:'f32-planar'});
+      if (ch > 1) {
+        const tmp = new Float32Array(n);
+        for (let c = 1; c < ch; c++) {
+          frame.copyTo(tmp, {planeIndex:c, format:'f32-planar'});
+          for (let i = 0; i < n; i++) mono[i] += tmp[i];
+        }
+        const inv = 1 / ch;
+        for (let i = 0; i < n; i++) mono[i] *= inv;
+      }
+    } catch {
+      const interleaved = new Float32Array(n * ch);
+      frame.copyTo(interleaved, {planeIndex:0, format:'f32'});
+      mono = new Float32Array(n);
+      const inv = 1 / ch;
+      for (let i = 0; i < n; i++) {
+        let sum = 0;
+        for (let c = 0; c < ch; c++) sum += interleaved[i * ch + c];
+        mono[i] = sum * inv;
+      }
+    }
+    if (sr === 48000) return mono;
+    const outLen = Math.max(1, Math.round(n * 48000 / sr));
+    const resampled = new Float32Array(outLen);
+    const ratio = (n - 1) / Math.max(1, outLen - 1);
+    for (let i = 0; i < outLen; i++) {
+      const pos = i * ratio, idx = Math.floor(pos), frac = pos - idx;
+      const a = mono[idx], b = mono[Math.min(n - 1, idx + 1)];
+      resampled[i] = a + (b - a) * frac;
+    }
+    return resampled;
+  }
+  function pushTrackSamples(v, chunk) {
+    v.chunks.push(chunk); v.buffered += chunk.length; v.lastFrameAt = clock();
+    // Cap per-track backlog (~0.5s) to prevent unbounded drift if a track bursts.
+    const cap = batch * 6;
+    while (v.buffered > cap && v.chunks.length > 1) { const drop = v.chunks.shift(); v.buffered -= drop.length; }
+  }
+  function takeTrackSamples(v, count, dst) {
+    let pos = 0;
+    while (pos < count && v.chunks.length) {
+      const head = v.chunks[0], need = count - pos;
+      if (head.length <= need) {
+        for (let i = 0; i < head.length; i++) dst[pos + i] += head[i];
+        pos += head.length; v.buffered -= head.length; v.chunks.shift();
+      } else {
+        for (let i = 0; i < need; i++) dst[pos + i] += head[i];
+        v.chunks[0] = head.subarray(need); v.buffered -= need; pos += need;
+      }
+    }
+  }
+  function flushDirectMix(s) {
+    if (!s.running || s !== session || !s.reported) return;
+    if (roomHere() !== s.room) return finish(s,'room-changed');
+    for (;;) {
+      let maxBuf = 0, readyActive = 0, waitingActive = 0;
+      const t = clock();
+      for (const v of s.sources.values()) {
+        if (v.buffered > maxBuf) maxBuf = v.buffered;
+        const active = t - v.lastFrameAt < 120;
+        if (active) { if (v.buffered >= batch) readyActive++; else waitingActive++; }
+      }
+      if (maxBuf < batch) break;
+      // If another active track is within 1 frame of completing, wait briefly unless backlog >= 2*batch.
+      if (waitingActive > 0 && readyActive > 0 && maxBuf < batch + 480) break;
+      if (s.unacked.length >= maxInFlight) return finish(s,'relay-overrun');
+      const mixed = new Float32Array(batch);
+      for (const v of s.sources.values()) if (v.buffered > 0) takeTrackSamples(v, batch, mixed);
+      for (let i = 0; i < batch; i++) {
+        if (mixed[i] > 1) mixed[i] = 1; else if (mixed[i] < -1) mixed[i] = -1;
+      }
+      s.lastPCM = clock(); s.unacked.push(s.lastPCM);
+      send(s,{type:'pcm',samples:mixed},[mixed.buffer]);
+    }
+  }
+  function attachDirectTrack(s, track) {
+    const change = () => synchronize(s);
+    const proc = new TrackProcessor({track});
+    const reader = proc.readable.getReader();
+    const v = {reader, change, chunks:[], buffered:0, lastFrameAt:0, closed:false};
+    s.sources.set(track, v);
+    track.addEventListener('ended', change);
+    void (async () => {
+      try {
+        for (;;) {
+          const {value:frame, done} = await reader.read();
+          if (done || !frame) break;
+          try {
+            if (v.closed || !s.running || s !== session) break;
+            if (roomHere() !== s.room) { finish(s,'room-changed'); break; }
+            const mono = copyAudioFrameMono48k(frame);
+            if (!mono) { finish(s,'invalid-pcm'); break; }
+            pushTrackSamples(v, mono);
+            flushDirectMix(s);
+          } finally { safe(() => frame.close()); }
+        }
+      } catch { if (!v.closed && s === session && s.running) synchronize(s); }
+    })();
+  }
   function register(pc) {
     // Prune without reading any track, even when idle for repeated Meet calls.
     for (const ref of registered.keys()) if (!ref.deref()) { registered.delete(ref); session?.watched.delete(ref); }
@@ -99,11 +206,15 @@
       if (wanted.size > maxSources) return finish(s,'too-many-sources');
       for (const [track,v] of s.sources) if (!wanted.has(track)) { detach(track,v); s.sources.delete(track); }
       for (const track of wanted) if (!s.sources.has(track)) {
-        // One non-owning stream per track: createMediaStreamSource selects just
-        // one audio track, even when its input contains multiple audio tracks.
-        const node = s.ctx.createMediaStreamSource(new Stream([track]));
-        const change = () => synchronize(s);
-        s.sources.set(track,{node,change}); track.addEventListener('ended',change); node.connect(s.tap);
+        if (s.directMode) {
+          attachDirectTrack(s, track);
+        } else {
+          // One non-owning stream per track: createMediaStreamSource selects just
+          // one audio track, even when its input contains multiple audio tracks.
+          const node = s.ctx.createMediaStreamSource(new Stream([track]));
+          const change = () => synchronize(s);
+          s.sources.set(track,{node,change}); track.addEventListener('ended',change); node.connect(s.tap);
+        }
       }
       if (s.reported !== s.sources.size) {
         if (!s.reported && s.sources.size) { s.lastPCM = clock(); s.lastAudioTime = null; }
@@ -138,62 +249,32 @@
     if (s !== session || s.activating) return;
     s.activating = true;
     try {
-      // Statically injected MAIN world runs under Meet's strict CSP/Trusted Types,
-      // which blocks external/Blob AudioWorklet modules. Prefer Chromium's native
-      // MediaStreamTrackProcessor (zero deprecation warnings, off-main-thread
-      // WebAudio mixing) and fall back to ScriptProcessor only if unavailable.
-      const ctx = s.ctx = new AC({sampleRate:48000,sinkId:{type:'none'}});
-      if (ctx.sampleRate !== 48000) return finish(s,'sample-rate');
-      const useProcessor = typeof TrackProcessor === 'function' && typeof ctx.createMediaStreamDestination === 'function';
-      if (useProcessor) {
-        const dest = s.tap = ctx.createMediaStreamDestination();
-        dest.channelCount = 1; dest.channelCountMode = 'explicit';
-        const track = s.destTrack = dest.stream.getAudioTracks()[0];
-        if (!track) return finish(s,'audio-unavailable');
-        const proc = new TrackProcessor({track});
-        const reader = s.reader = proc.readable.getReader();
-        if (ctx.state !== 'running') await ctx.resume();
-        if (s !== session) return;
-        if (ctx.state !== 'running') return finish(s,'audio-suspended');
-        clearTimeout(s.deadline); s.running = true;
-        ctx.onstatechange = () => { if (ctx.state !== 'running') finish(s,'audio-suspended'); };
+      // Prefer Chromium's native MediaStreamTrackProcessor directly on each remote
+      // RTCRtpReceiver.track: bypasses Chromium's WebAudio crbug.com/933677 silent
+      // remote-track bug, avoids AudioContext suspend on hardware device switches,
+      // and eliminates ScriptProcessorNode deprecation warnings.
+      if (typeof TrackProcessor === 'function') {
+        s.directMode = true;
+        clearTimeout(s.deadline);
+        s.running = true;
+        s.lastPCM = clock();
+        // Keep remote timeline aligned during remote mute/DTX when live receivers pause emitting frames.
+        s.mixTimer = setInterval(() => {
+          if (!s.running || s !== session || !s.reported) return;
+          if (roomHere() !== s.room) return finish(s,'room-changed');
+          flushDirectMix(s);
+          const t = clock();
+          if (t - s.lastPCM >= 250 && s.unacked.length === 0) {
+            const silence = new Float32Array(batch);
+            s.lastPCM = t; s.unacked.push(t);
+            send(s,{type:'pcm',samples:silence},[silence.buffer]);
+          }
+        }, 85);
         synchronize(s);
-        let acc = new Float32Array(batch), filled = 0;
-        void (async () => {
-          try {
-            for (;;) {
-              const {value:frame, done} = await reader.read();
-              if (done || !frame) break;
-              try {
-                if (!s.running || s !== session) break;
-                if (!s.reported) { filled = 0; s.lastAudioTime = null; continue; }
-                if (roomHere() !== s.room) { finish(s,'room-changed'); break; }
-                if (frame.sampleRate !== 48000 || frame.numberOfFrames < 1 || frame.numberOfChannels < 1) { finish(s,'invalid-pcm'); break; }
-                const ts = Number.isFinite(frame.timestamp) ? frame.timestamp / 1e6 : NaN;
-                if (Number.isFinite(ts)) {
-                  if (s.lastAudioTime !== null && ts - s.lastAudioTime > 4*batch/48000) { finish(s,'audio-gap'); break; }
-                  s.lastAudioTime = ts;
-                }
-                const chunk = new Float32Array(frame.numberOfFrames);
-                frame.copyTo(chunk, {planeIndex:0, format:'f32-planar'});
-                let offset = 0;
-                while (offset < chunk.length) {
-                  const take = Math.min(batch - filled, chunk.length - offset);
-                  acc.set(chunk.subarray(offset, offset + take), filled);
-                  filled += take; offset += take;
-                  if (filled === batch) {
-                    if (s.unacked.length >= maxInFlight) { finish(s,'relay-overrun'); return; }
-                    const samples = acc; acc = new Float32Array(batch); filled = 0;
-                    s.lastPCM = clock(); s.unacked.push(s.lastPCM);
-                    send(s,{type:'pcm',samples},[samples.buffer]);
-                  }
-                }
-              } finally { safe(() => frame.close()); }
-            }
-          } catch { if (s === session && s.running) finish(s,'pcm-unavailable'); }
-        })();
         return;
       }
+      const ctx = s.ctx = new AC({sampleRate:48000,sinkId:{type:'none'}});
+      if (ctx.sampleRate !== 48000) return finish(s,'sample-rate');
       const tap = s.tap = ctx.createScriptProcessor(batch,1,1);
       tap.onaudioprocess = event => {
         if (!s.running || s !== session || !s.reported) return;

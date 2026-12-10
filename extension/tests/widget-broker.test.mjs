@@ -282,3 +282,13 @@ test('lost admission or a mid-start mic choice flip cancels setup before startin
 test('current widget but legacy or unsupported idle engine must not authorize meeting audio on either route',async()=>{
  for(const entry of ['widget','toolbar'])for(const enginePolicy of [undefined,'unknown']){const f=fixture();f.enginePolicy=enginePolicy;const r=await (entry==='toolbar'?f.toolbar():f.start(true));assert.equal(r.outcome,'error');assert.deepEqual(f.starts(),[]);assert.deepEqual(f.native,[]);assert.deepEqual(f.capture,[]);assert.equal(f.micRequests,0);}
 });
+
+test('named Google Meet tab titles are forwarded as meetingTitle while code-only titles are omitted',async()=>{
+ const f=fixture();f.tabs.set(7,{id:7,active:true,url:meet,title:'Meet - Weekly Architecture Sync'});
+ assert.equal((await f.start(true)).phase,'recording');
+ assert.equal(f.starts()[0].meetingTitle,'Weekly Architecture Sync');
+ await f.widget('stop');
+ const g=fixture();g.tabs.set(7,{id:7,active:true,url:meet,title:'Meet - '+call});
+ assert.equal((await g.start(true)).phase,'recording');
+ assert.equal('meetingTitle' in g.starts()[0],false);
+});

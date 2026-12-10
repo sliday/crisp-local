@@ -212,8 +212,30 @@ export function createEngine({runtime, db = journal, filters = noiseNodes, locks
           throw e instanceof Notice ? e : new Notice(stage);
         }
         guard();
-        const [track] = l.micStream.getAudioTracks?.() || l.micStream.getTracks?.() || [];
-        if (track) track.onended = () => { if (live === l && l.phase === 'recording') muteMic(l); };
+        const bindMicTrack = (stream) => {
+          const [track] = stream?.getAudioTracks?.() || stream?.getTracks?.() || [];
+          if (!track) return;
+          track.onended = () => {
+            if (live !== l || l.phase !== 'recording' || !l.mic) return;
+            // Attempt automatic default-mic recovery on mid-call Bluetooth/device switch.
+            const nowMs = Date.now();
+            if (l.reopeningMic || (l.lastMicReopen && nowMs - l.lastMicReopen < 2000)) { muteMic(l); return; }
+            l.reopeningMic = true; l.lastMicReopen = nowMs;
+            void Promise.resolve(media.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}, video:false}))
+              .then(nextStream => {
+                if (live !== l || l.phase !== 'recording' || !l.mic || !l.ctx || !l.filters?.me) { stopStream(nextStream); return; }
+                try { l.micNode?.disconnect(); } catch {}
+                stopStream(l.micStream);
+                l.micStream = nextStream;
+                l.micNode = l.ctx.createMediaStreamSource(nextStream);
+                l.micNode.connect(l.filters.me);
+                bindMicTrack(nextStream);
+              })
+              .catch(() => { if (live === l && l.phase === 'recording') muteMic(l); })
+              .finally(() => { l.reopeningMic = false; });
+          };
+        };
+        bindMicTrack(l.micStream);
       }
       stage = 'Could not start browser audio or the noise filter.';
       l.ctx = new Context({sampleRate:48000, latencyHint:'interactive'});
@@ -234,7 +256,8 @@ export function createEngine({runtime, db = journal, filters = noiseNodes, locks
       guard();
       stage = 'Could not open the local audio journal.'; await open(); guard();
       stage = 'Local helper unavailable. Start the Crisp helper and try again.';
-      const title = 'Meet ' + m.room + ' ' + new Date().toISOString();
+      const rawTitle = typeof m.meetingTitle === 'string' ? m.meetingTitle.replace(/[\x00-\x1f\x7f]+/g, ' ').trim().slice(0, 120) : '';
+      const title = rawTitle || ('Meet ' + m.room + ' ' + new Date().toISOString());
       const {id} = await (await api('/sessions', 'POST', {title}, true)).json();
       if (typeof id !== 'string' || !uuid.test(id)) throw new Notice('Invalid local helper response.');
       guard(); stage = 'Could not commit the local audio journal.';

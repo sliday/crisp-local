@@ -206,24 +206,19 @@ test('unnegotiated, inactive and send-only lines never become remote input even 
   assert.equal(f.nodes.length,0);assert(!f.packets.some(m=>m.type==='pcm'||m.type==='self-pcm'));
 });
 
-test('prefers MediaStreamTrackProcessor over deprecated ScriptProcessorNode, batches arbitrary frames cleanly, and closes resources',async t=>{
-  let scriptProcessorCalls=0, closedFrames=0, cancelled=false, stoppedDest=false;
-  const queue=[]; let waiter=null;
-  const push=frame=>{if(waiter){const r=waiter;waiter=null;r({value:frame,done:false});}else queue.push(frame);};
-  const destTrack={kind:'audio',stop(){stoppedDest=true;}};
-  class Context {
-    state='running'; sampleRate=48000; destination={};
-    createMediaStreamSource(stream){return {track:stream.tracks[0],connect(to){this.to=to;},disconnect(){this.to=null;}};}
-    createMediaStreamDestination(){return {channelCount:2,channelCountMode:'max',stream:{getAudioTracks:()=>[destTrack]},disconnect(){}};}
-    createScriptProcessor(){scriptProcessorCalls++;throw Error('Should not call ScriptProcessorNode');}
-    async resume(){} async close(){this.state='closed';}
-  }
+test('prefers direct per-track MediaStreamTrackProcessor (bypassing WebAudio silent-track bug), mixes multiple receivers, and closes resources',async t=>{
+  let audioContextCalls=0, closedFrames=0, cancelled=0;
+  const queues=new Map(), waiters=new Map();
+  const push=(track,frame)=>{const w=waiters.get(track);if(w){waiters.delete(track);w({value:frame,done:false});}else queues.get(track).push(frame);};
+  class Context { constructor(){audioContextCalls++;throw Error('Direct TrackProcessor mode should not create AudioContext');} }
   class Processor {
-    constructor({track}){assert.equal(track,destTrack);}
-    readable={getReader:()=>({
-      read:()=>queue.length?Promise.resolve({value:queue.shift(),done:false}):new Promise(r=>{waiter=r;}),
-      cancel:async()=>{cancelled=true;if(waiter){const r=waiter;waiter=null;r({done:true});}}
-    })};
+    constructor({track}){
+      this.track=track; queues.set(track,[]);
+      this.readable={getReader:()=>({
+        read:()=>{const q=queues.get(track);return q.length?Promise.resolve({value:q.shift(),done:false}):new Promise(r=>{waiters.set(track,r);});},
+        cancel:async()=>{cancelled++;const w=waiters.get(track);if(w){waiters.delete(track);w({done:true});}}
+      })};
+    }
   }
   const f=fixture(t);
   const g2={...f.g,RTCPeerConnection:f.PC,webkitRTCPeerConnection:f.PC,AudioContext:Context,MediaStreamTrackProcessor:Processor};
@@ -233,27 +228,29 @@ test('prefers MediaStreamTrackProcessor over deprecated ScriptProcessorNode, bat
   g2.postMessage=(data,target,ps)=>{handoffs.push(data);ports.push(ps[0]);ps[0].onmessage=e=>packets.push(e.data);};
   const ctx=vm.createContext(g2);vm.runInContext(code,ctx);
   const api=g2.__crispMeetInboundV1, pc=new g2.RTCPeerConnection();
-  pc.receive(new f.Track());
+  const trackA=new f.Track(), trackB=new f.Track();
+  pc.receive(trackA); pc.receive(trackB);
   const key=randomUUID(), proof=await sign(key);
   assert.equal((await api.start(key,room,proof)).ok,true);
   ports[0].postMessage({type:'ready'});
-  await until(()=>packets.some(m=>m.type==='sources'&&m.count===1));
-  // Feed 9 x 480-sample chunks (= 4320 samples) -> must emit 1 exact 4096-sample PCM packet!
+  await until(()=>packets.some(m=>m.type==='sources'&&m.count===2));
+  // Feed 9 x 480-sample frames (= 4320 samples) on both tracks -> must sum (0.25 + 0.15 = 0.40) into 1 exact 4096-sample PCM packet!
   for(let n=0;n<9;n++){
-    const data=new Float32Array(480).fill(0.25);
-    push({sampleRate:48000,numberOfFrames:480,numberOfChannels:1,timestamp:n*10000,
-      copyTo(dst,opts){assert.equal(opts.format,'f32-planar');dst.set(data);},
-      close(){closedFrames++;}});
+    for(const [tr,val] of [[trackA,0.25],[trackB,0.15]]){
+      const data=new Float32Array(480).fill(val);
+      push(tr,{sampleRate:48000,numberOfFrames:480,numberOfChannels:1,timestamp:n*10000,
+        copyTo(dst,opts){assert.equal(opts.format,'f32-planar');dst.set(data);},
+        close(){closedFrames++;}});
+    }
   }
   await until(()=>packets.some(m=>m.type==='pcm'));
   const pcm=packets.find(m=>m.type==='pcm');
   assert.equal(pcm.samples.length,4096);
-  assert.equal(pcm.samples[0],0.25);
-  assert.equal(pcm.samples[4095],0.25);
-  assert.equal(scriptProcessorCalls,0);
-  assert.equal(closedFrames,9);
-  api.stop(key);
-  assert.equal(cancelled,true);
-  assert.equal(stoppedDest,true);
+  assert.ok(Math.abs(pcm.samples[0]-0.40)<1e-5);
+  assert.ok(Math.abs(pcm.samples[4095]-0.40)<1e-5);
+  assert.equal(audioContextCalls,0);
+  assert.equal(closedFrames,18);
+  assert.equal(api.stop(key).ok,true);
+  assert.equal(cancelled,2);
   ports[0].close();
 });
