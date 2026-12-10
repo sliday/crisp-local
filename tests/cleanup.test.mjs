@@ -90,17 +90,35 @@ test('player embeds both verbatim ASR text and cleanText with Cleaned/Original t
   assert.match(html, /"cleanupModel":"gemma4:e4b-mlx"/);
 });
 
-test('suggestTitle returns concise local Ollama title and rejects generic/code-only fallbacks', async () => {
-  const segs = [
-    { start: 0, end: 4, speaker: 'Me', text: 'Let us review the Q3 migration timeline and database cutover plan.' },
-    { start: 4, end: 9, speaker: 'Remote', text: 'Sounds good, we should verify backups before Friday.' },
-  ];
+test('suggestTitle samples across long calls, passes real participants + summary, and rejects generic/code-only fallbacks', async () => {
+  const segs = Array.from({ length: 80 }, (_, i) => ({
+    start: i * 5,
+    end: i * 5 + 4,
+    speaker: i % 2 === 0 ? 'Me' : 'Alex',
+    text: i === 0
+      ? 'Hey Alex, ready to review the Q3 migration timeline?'
+      : i >= 38 && i <= 42
+        ? 'The database cutover window is Friday evening with full backups.'
+        : i === 79
+          ? 'Great, Alex will run the final dry run on Thursday.'
+          : `Turn ${i} details about schema validation.`,
+  }));
+  let seenUserPrompt = '';
   const ok = await suggestTitle(segs, {
     model: 'gemma4:e4b-mlx',
+    reviewSummary: 'Summary: Q3 database cutover and backup verification with Alex.',
     verify: false,
-    chat: async () => ({ message: { content: JSON.stringify({ title: '"Q3 Database Migration Plan."' }) } }),
+    chat: async req => {
+      seenUserPrompt = req.messages[1].content;
+      return { message: { content: JSON.stringify({ title: '"Q3 Database Migration with Alex."' }) } };
+    },
   });
-  assert.equal(ok, 'Q3 Database Migration Plan');
+  assert.equal(ok, 'Q3 Database Migration with Alex');
+  assert.match(seenUserPrompt, /Known participants: Alex/);
+  assert.doesNotMatch(seenUserPrompt, /Known participants:.*\bMe\b/);
+  assert.match(seenUserPrompt, /Meeting summary:/);
+  assert.match(seenUserPrompt, /Friday evening with full backups/);
+  assert.match(seenUserPrompt, /final dry run on Thursday/);
 
   const empty = await suggestTitle([], {
     model: 'gemma4:e4b-mlx',
