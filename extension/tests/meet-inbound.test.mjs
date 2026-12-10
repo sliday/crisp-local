@@ -254,3 +254,46 @@ test('prefers direct per-track MediaStreamTrackProcessor (bypassing WebAudio sil
   assert.equal(cancelled,2);
   ports[0].close();
 });
+
+test('direct MediaStreamTrackProcessor flushes short remote tail (<4096 samples) after DTX pause instead of dropping behind silence',async t=>{
+  const queues=new Map(), waiters=new Map();
+  const push=(track,frame)=>{const w=waiters.get(track);if(w){waiters.delete(track);w({value:frame,done:false});}else queues.get(track).push(frame);};
+  class Processor {
+    constructor({track}){
+      this.track=track; queues.set(track,[]);
+      this.readable={getReader:()=>({
+        read:()=>{const q=queues.get(track);return q.length?Promise.resolve({value:q.shift(),done:false}):new Promise(r=>{waiters.set(track,r);});},
+        cancel:async()=>{const w=waiters.get(track);if(w){waiters.delete(track);w({done:true});}}
+      })};
+    }
+  }
+  const f=fixture(t);
+  const g2={...f.g,RTCPeerConnection:f.PC,webkitRTCPeerConnection:f.PC,MediaStreamTrackProcessor:Processor};
+  Object.defineProperty(g2,'__crispMeetAuthorityV1',{value:jwk,writable:false,configurable:false});
+  g2.window=g2; g2.top=g2;
+  const packets=[], ports=[];
+  g2.postMessage=(_data,_target,ps)=>{ports.push(ps[0]);ps[0].onmessage=e=>packets.push(e.data);};
+  vm.runInContext(code,vm.createContext(g2));
+  const api=g2.__crispMeetInboundV1, pc=new g2.RTCPeerConnection(), track=new f.Track();
+  pc.receive(track);
+  const key=randomUUID(), proof=await sign(key);
+  assert.equal((await api.start(key,room,proof)).ok,true);
+  ports[0].postMessage({type:'ready'});
+  await until(()=>packets.some(m=>m.type==='sources'&&m.count===1));
+  // Remote says a short 10 ms word (480 samples < 4096 batch), then WebRTC DTX pauses frames.
+  const word=new Float32Array(480).fill(0.35);
+  push(track,{sampleRate:48000,numberOfFrames:480,numberOfChannels:1,timestamp:0,
+    copyTo(dst){dst.set(word);}, close(){}});
+  await turn(); await turn();
+  assert.equal(packets.some(m=>m.type==='pcm'),false);
+  // Advance clock 160 ms and trigger mixTimer -> stale tail must be flushed, not discarded!
+  f.seek(160);
+  await until(()=>packets.some(m=>m.type==='pcm'));
+  const pcm=packets.find(m=>m.type==='pcm');
+  assert.equal(pcm.samples.length,4096);
+  assert.ok(Math.abs(pcm.samples[0]-0.35)<1e-5);
+  assert.ok(Math.abs(pcm.samples[479]-0.35)<1e-5);
+  assert.equal(pcm.samples[480],0);
+  assert.equal(api.stop(key).ok,true);
+  ports[0].close();
+});

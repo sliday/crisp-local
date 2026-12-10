@@ -167,3 +167,24 @@ test('relay loss salvages both saved prefixes as partial; absent relay cannot st
  const f=fixture();let start=f.raw();f.clock.advance(5000);let r=await start;assert.equal(r.outcome,'error');assert.match(r.detail,/relay/);assert.equal(f.inputs.length+f.reqs.length,0);
  start=f.start();await start;f.peer.disconnect();await until(()=>f.calls.some(c=>c.path.endsWith('/finish')));assert.equal(f.ctx.state,'closed');assert.equal(JSON.parse(f.calls.at(-1).body).partial,true);assert.match((await f.call('status')).detail,/incomplete/);assert.equal(f.inputs.length,0);
 });
+
+test('mid-call mic track end (device switch) re-acquires default mic with echoCancellation + AGC and keeps recording active',async()=>{
+ const f=fixture();
+ const started=await f.start({includeMic:true});
+ assert.equal(started.phase,'recording'); assert.equal(started.mic,true); assert.equal(f.inputs.length,1);
+ const firstTrack=f.inputs[0].s.getAudioTracks()[0];
+ assert.equal(typeof firstTrack.onended,'function');
+ // Simulate Bluetooth/headset disconnect ending the first mic track mid-call.
+ firstTrack.readyState='ended';
+ firstTrack.onended();
+ await until(()=>f.inputs.length===2 && f.sources.length===2);
+ assert.deepEqual(f.inputs[1].opts.audio,{echoCancellation:true,noiseSuppression:false,autoGainControl:true});
+ assert.equal((await f.call('status')).mic,true);
+ assert.deepEqual(f.sources[1].src.dest,[f.filters.me]);
+ // If a second switch occurs within 2s anti-loop guard, falls back safely to muting mic rather than looping.
+ const secondTrack=f.inputs[1].s.getAudioTracks()[0];
+ secondTrack.readyState='ended';
+ secondTrack.onended();
+ assert.equal((await f.call('status')).mic,false);
+ assert.equal((await f.call('stop')).outcome,'saved');
+});

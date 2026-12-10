@@ -1090,6 +1090,61 @@ def cmd_live(args):
         for c in range(outdata.shape[1]):
             outdata[:, c] = buf
 
+    class _StreamingResampler1D:
+        """Click-free stateful 1D resampler (continuous Butterworth + Catmull-Rom cubic across blocks)."""
+
+        def __init__(self, in_sr, out_sr):
+            self.in_sr = int(in_sr)
+            self.out_sr = int(out_sr)
+            self.passthrough = self.in_sr == self.out_sr
+            if self.passthrough:
+                return
+            self.step = float(self.in_sr) / float(self.out_sr)
+            self.phase = 0.0
+            self.hist = np.zeros(3, dtype=np.float32)
+            if self.out_sr < self.in_sr:
+                cutoff = 0.45 * self.out_sr / (0.5 * self.in_sr)
+                self._sos = sp_signal.butter(6, min(cutoff, 0.98), btype="low", output="sos")
+                self._zi = sp_signal.sosfilt_zi(self._sos) * 0.0
+            else:
+                self._sos = None
+                self._zi = None
+
+        def process(self, x):
+            if self.passthrough or x.size == 0:
+                return x.astype(np.float32, copy=False)
+            arr = x.astype(np.float32, copy=False)
+            if self._sos is not None:
+                arr, self._zi = sp_signal.sosfilt(self._sos, arr, zi=self._zi)
+                arr = arr.astype(np.float32, copy=False)
+            buf = np.concatenate([self.hist, arr])
+            n_new = arr.size
+            if self.phase >= n_new:
+                self.phase -= n_new
+                self.hist = buf[-3:].copy()
+                return np.zeros(0, dtype=np.float32)
+            n_out = int(np.floor((n_new - self.phase) / self.step)) + 1
+            pos = self.phase + np.arange(n_out, dtype=np.float64) * self.step
+            pos = pos[pos < n_new]
+            if pos.size == 0:
+                self.hist = buf[-3:].copy()
+                return np.zeros(0, dtype=np.float32)
+            self.phase = float(pos[-1] + self.step - n_new)
+            shifted = pos + 1.0
+            idx = np.floor(shifted).astype(np.int64)
+            t = (shifted - idx).astype(np.float32)
+            p0, p1, p2, p3 = buf[idx - 1], buf[idx], buf[idx + 1], buf[idx + 2]
+            t2 = t * t
+            t3 = t2 * t
+            out = 0.5 * (
+                (2.0 * p1)
+                + (-p0 + p2) * t
+                + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2
+                + (-p0 + 3.0 * p1 - 3.0 * p2 + p3) * t3
+            )
+            self.hist = buf[-3:].copy()
+            return out.astype(np.float32, copy=False)
+
     # Use native CoreAudio HAL blocksize (0) so Bluetooth/AirPods never clamp/truncate blocks
     with (
         sd.InputStream(device=in_idx, channels=in_ch, samplerate=in_sr, blocksize=0, dtype="float32", callback=in_cb) as in_stream,
@@ -1098,12 +1153,9 @@ def cmd_live(args):
         actual_in_sr = int(round(in_stream.samplerate))
         actual_out_sr = int(round(out_stream.samplerate))
         in_block = int(round(actual_in_sr * (conv.block_ms / 1000.0)))
-        out_block = int(round(actual_out_sr * (conv.block_ms / 1000.0)))
-        import math
-        g_in = math.gcd(16000, actual_in_sr)
-        in_up, in_down = 16000 // g_in, actual_in_sr // g_in
-        g_out = math.gcd(actual_out_sr, conv.sr)
-        out_up, out_down = actual_out_sr // g_out, conv.sr // g_out
+        in_resampler = _StreamingResampler1D(actual_in_sr, 16000)
+        out_resampler = _StreamingResampler1D(conv.sr, actual_out_sr)
+        pending_16k = np.zeros(0, dtype=np.float32)
         sys.stderr.write(
             f"LIVE ACCENT [{args.preset}/{device}]: {in_info['name']} ({actual_in_sr} Hz) -> "
             f"Seed-VC ({conv.sr} Hz, voice_preserve={conv.voice_preserve:.2f}, ~{conv.algorithmic_latency_ms:.0f}ms algo) -> "
@@ -1113,23 +1165,20 @@ def cmd_live(args):
             mono_in = in_fifo.pop_wait(in_block, timeout=0.15)
             if mono_in is None:
                 continue
-            if actual_in_sr != 16000:
-                chunk_16k = sp_signal.resample_poly(mono_in, in_up, in_down).astype(np.float32)
-            else:
-                chunk_16k = mono_in
-            if len(chunk_16k) < conv.block_frame_16k:
-                chunk_16k = np.pad(chunk_16k, (0, conv.block_frame_16k - len(chunk_16k)))
-            elif len(chunk_16k) > conv.block_frame_16k:
-                chunk_16k = chunk_16k[: conv.block_frame_16k]
-            out_model, ms, active = conv.process_block(chunk_16k)
-            if conv.sr != actual_out_sr:
-                out_play = sp_signal.resample_poly(out_model, out_up, out_down).astype(np.float32)
-            else:
-                out_play = out_model.astype(np.float32, copy=False)
-            out_fifo.push(out_play)
-            tag = "ACCENT-LIVE" if active else "quiet"
-            sys.stderr.write(f"\r\033[2KACCENT infer {ms:5.1f} ms / {conv.block_ms:.0f} ms | ~{conv.algorithmic_latency_ms + ms:.0f} ms e2e | {tag}")
-            sys.stderr.flush()
+            chunk_16k = in_resampler.process(mono_in)
+            if chunk_16k.size == 0:
+                continue
+            pending_16k = chunk_16k if pending_16k.size == 0 else np.concatenate([pending_16k, chunk_16k])
+            while pending_16k.size >= conv.block_frame_16k and not stop:
+                blk_16k = pending_16k[: conv.block_frame_16k]
+                pending_16k = pending_16k[conv.block_frame_16k :]
+                out_model, ms, active = conv.process_block(blk_16k)
+                out_play = out_resampler.process(out_model)
+                if out_play.size > 0:
+                    out_fifo.push(out_play)
+                tag = "ACCENT-LIVE" if active else "quiet"
+                sys.stderr.write(f"\r\033[2KACCENT infer {ms:5.1f} ms / {conv.block_ms:.0f} ms | ~{conv.algorithmic_latency_ms + ms:.0f} ms e2e | {tag}")
+                sys.stderr.flush()
     sys.stderr.write("\nStopped live accent engine.\n")
     return 0
 
