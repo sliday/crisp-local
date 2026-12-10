@@ -221,9 +221,10 @@ export function createEngine({runtime, db = journal, filters = noiseNodes, locks
             const nowMs = Date.now();
             if (l.reopeningMic || (l.lastMicReopen && nowMs - l.lastMicReopen < 2000)) { muteMic(l); return; }
             l.reopeningMic = true; l.lastMicReopen = nowMs;
-            void Promise.resolve(media.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}, video:false}))
+            const reopenAudio = {echoCancellation:true, noiseSuppression:false, autoGainControl:true};
+            void interruptible(media.getUserMedia({audio:reopenAudio, video:false}), l.abort.signal, stopStream, 8000)
               .then(nextStream => {
-                if (live !== l || l.phase !== 'recording' || !l.mic || !l.ctx || !l.filters?.me) { stopStream(nextStream); return; }
+                if (live !== l || l.phase !== 'recording' || l.sealed || !l.mic || !l.ctx || !l.filters?.me) { stopStream(nextStream); return; }
                 try { l.micNode?.disconnect(); } catch {}
                 stopStream(l.micStream);
                 l.micStream = nextStream;
@@ -231,7 +232,7 @@ export function createEngine({runtime, db = journal, filters = noiseNodes, locks
                 l.micNode.connect(l.filters.me);
                 bindMicTrack(nextStream);
               })
-              .catch(() => { if (live === l && l.phase === 'recording') muteMic(l); })
+              .catch(() => { if (live === l && l.phase === 'recording' && !l.sealed) muteMic(l); })
               .finally(() => { l.reopeningMic = false; });
           };
         };

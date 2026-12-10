@@ -59,10 +59,10 @@ PRESETS = {
         "repo": "Plachta/Seed-VC",
         "ckpt": "DiT_uvit_tat_xlsr_ema.pth",
         "cfg": "config_dit_mel_seed_uvit_xlsr_tiny.yml",
-        "default_block_ms": 240.0,
+        "default_block_ms": 180.0,
         "default_steps": 4,
-        "default_extra": 0.8,
-        "default_extra_ce": 1.6,
+        "default_extra": 0.5,
+        "default_extra_ce": 1.0,
     },
     "clarity": {
         "arch": "v1",
@@ -273,9 +273,12 @@ def _load_engine_v1_impl(preset_name, device, fp16=True):
 
         @torch.no_grad()
         def semantic_fn(waves_16k):
-            arrs = [waves_16k[b].cpu().numpy() for b in range(len(waves_16k))]
-            inp = fe(arrs, return_tensors="pt", return_attention_mask=True, padding=True, sampling_rate=16000).to(device)
-            out = w2v(inp.input_values.half())
+            # Normalize directly on MPS (matches Wav2Vec2FeatureExtractor zero-mean unit-var)
+            # without MPS->CPU->NumPy->MPS round-trips on every streaming block.
+            mean = waves_16k.mean(dim=-1, keepdim=True)
+            var = waves_16k.var(dim=-1, keepdim=True, unbiased=False)
+            normed = ((waves_16k - mean) / torch.sqrt(var + 1e-7)).half()
+            out = w2v(normed)
             return out.last_hidden_state.float()
 
     else:
@@ -341,10 +344,10 @@ class StreamingAccentConverter:
         self,
         eng,
         ref_wav_path,
-        block_time=0.24,
-        crossfade_time=0.04,
-        extra_time=0.8,
-        extra_time_ce=1.6,
+        block_time=0.18,
+        crossfade_time=0.03,
+        extra_time=0.5,
+        extra_time_ce=1.0,
         extra_time_right=0.02,
         diffusion_steps=4,
         cfg_rate=0.7,
@@ -382,11 +385,14 @@ class StreamingAccentConverter:
         self.skip_tail_frames = self.extra_frame_right // self.zc
 
         self.ring_16k = torch.zeros(self.input_len_16k, dtype=torch.float32, device=self.device)
+        self._ring_shift = torch.empty(self.input_len_16k - self.block_frame_16k, dtype=torch.float32, device=self.device)
         self.sola_buffer = torch.zeros(self.sola_buffer_frame, dtype=torch.float32, device=self.device)
+        self._sola_ones = torch.ones(1, 1, self.sola_buffer_frame, device=self.device)
+        self._silence_wav = torch.zeros(self.block_frame + self.sola_buffer_frame + self.sola_search_frame, device=self.device)
         self.fade_in = torch.sin(0.5 * np.pi * torch.linspace(0.0, 1.0, self.sola_buffer_frame, device=self.device)) ** 2
         self.fade_out = 1.0 - self.fade_in
 
-        # Precompute target accent reference conditioning once
+        # Precompute target accent reference conditioning + constant sequence lengths once
         ref_np, _ = librosa.load(str(ref_wav_path), sr=self.sr, mono=True)
         ref_np = ref_np[: int(self.sr * max_prompt_sec)].astype(np.float32)
         ref_t = torch.from_numpy(ref_np).to(self.device)
@@ -396,10 +402,22 @@ class StreamingAccentConverter:
             fbank = torchaudio.compliance.kaldi.fbank(ref_16k.unsqueeze(0), num_mel_bins=80, dither=0, sample_frequency=16000)
             fbank = fbank - fbank.mean(dim=0, keepdim=True)
             self.style2 = eng["campplus"](fbank.unsqueeze(0))
+            self._style2_norm = self.style2.norm(dim=-1, keepdim=True)
+            self._style2_unit = F.normalize(self.style2, dim=-1)
+            # Pre-warm CAMPPlus with the exact live caller tail length (1.0s = 16000 samples)
+            # so Metal/MPS kernels never compile mid-call and cause a real-time deadline miss.
+            if self.voice_preserve > 0.0:
+                warm_tail = torch.zeros(1, min(self.input_len_16k, 16000), dtype=torch.float32, device=self.device)
+                warm_fb = torchaudio.compliance.kaldi.fbank(warm_tail, num_mel_bins=80, dither=0, sample_frequency=16000)
+                _ = eng["campplus"]((warm_fb - warm_fb.mean(dim=0, keepdim=True)).unsqueeze(0))
             self.mel2 = eng["to_mel"](ref_t.unsqueeze(0))
             t2_len = torch.LongTensor([self.mel2.size(2)]).to(self.device)
             self.prompt_cond = eng["model"].length_regulator(s_ref, ylens=t2_len, n_quantizers=3, f0=None)[0]
 
+        total_frames = self.skip_head_frames + self.return_frames + self.skip_tail_frames - self.ce_dit_diff_frames
+        target_mel_frames = int(total_frames / 50.0 * self.sr // self.hop)
+        self._target_len = torch.LongTensor([target_mel_frames]).to(self.device)
+        self._cat_len = torch.LongTensor([self.prompt_cond.size(1) + target_mel_frames]).to(self.device)
         self.hang_blocks = 0
 
     @property
@@ -414,10 +432,11 @@ class StreamingAccentConverter:
     def process_block(self, block_16k_np):
         """Process exactly self.block_frame_16k samples at 16 kHz -> returns self.block_frame samples at self.sr."""
         t0 = time.perf_counter()
-        rms = float(np.sqrt(np.mean(block_16k_np * block_16k_np))) if block_16k_np.size else 0.0
+        rms = float(np.sqrt(float(np.dot(block_16k_np, block_16k_np)) / block_16k_np.size)) if block_16k_np.size else 0.0
         chunk_t = torch.from_numpy(block_16k_np.astype(np.float32, copy=False)).to(self.device)
-        self.ring_16k = torch.roll(self.ring_16k, shifts=-self.block_frame_16k)
-        self.ring_16k[-self.block_frame_16k :] = chunk_t
+        self._ring_shift.copy_(self.ring_16k[self.block_frame_16k :])
+        self.ring_16k[: -self.block_frame_16k].copy_(self._ring_shift)
+        self.ring_16k[-self.block_frame_16k :].copy_(chunk_t)
 
         active = rms >= self.silence_rms
         if active:
@@ -427,16 +446,16 @@ class StreamingAccentConverter:
             active = True
 
         if not active:
-            infer_wav = torch.zeros(self.block_frame + self.sola_buffer_frame + self.sola_search_frame, device=self.device)
+            infer_wav = self._silence_wav
         else:
             eng = self.eng
             style_cond = self.style2
             if self.voice_preserve > 0.0:
                 self._caller_active_blocks += 1
-                # Update caller's own CAMPPlus speaker timbre every few active blocks once >=0.7s speech collected
-                if self._caller_active_blocks >= 3 and (self._caller_style is None or self._caller_active_blocks % 6 == 0):
+                # Lock caller timbre quickly on blocks 3/7/12, then refresh sparsely (~every 40 blocks)
+                if self._caller_active_blocks in (3, 7, 12) or (self._caller_active_blocks > 12 and self._caller_active_blocks % 40 == 0):
                     try:
-                        tail_16k = self.ring_16k[-min(self.ring_16k.numel(), 24000) :]
+                        tail_16k = self.ring_16k[-min(self.ring_16k.numel(), 16000) :]
                         if float(torch.sqrt(torch.mean(tail_16k * tail_16k))) >= self.silence_rms:
                             fb = torchaudio.compliance.kaldi.fbank(tail_16k.unsqueeze(0), num_mel_bins=80, dither=0, sample_frequency=16000)
                             fb = fb - fb.mean(dim=0, keepdim=True)
@@ -449,19 +468,18 @@ class StreamingAccentConverter:
                         pass
                 if self._caller_style is not None:
                     w = self.voice_preserve
-                    blended = w * F.normalize(self._caller_style, dim=-1) + (1.0 - w) * F.normalize(self.style2, dim=-1)
-                    style_cond = F.normalize(blended, dim=-1) * self.style2.norm(dim=-1, keepdim=True)
+                    blended = w * F.normalize(self._caller_style, dim=-1) + (1.0 - w) * self._style2_unit
+                    style_cond = F.normalize(blended, dim=-1) * self._style2_norm
             s_alt = eng["semantic_fn"](self.ring_16k.unsqueeze(0))
             s_alt = s_alt[:, self.ce_dit_diff_frames :]
-            total_frames = self.skip_head_frames + self.return_frames + self.skip_tail_frames - self.ce_dit_diff_frames
-            target_len = torch.LongTensor([int(total_frames / 50.0 * self.sr // self.hop)]).to(self.device)
-            cond = eng["model"].length_regulator(s_alt, ylens=target_len, n_quantizers=3, f0=None)[0]
+            cond = eng["model"].length_regulator(s_alt, ylens=self._target_len, n_quantizers=3, f0=None)[0]
             cat_cond = torch.cat([self.prompt_cond, cond], dim=1)
+            cat_len = self._cat_len if cat_cond.size(1) == int(self._cat_len.item()) else torch.LongTensor([cat_cond.size(1)]).to(self.device)
             dtype = torch.float16 if eng["fp16"] else torch.float32
             with torch.autocast(device_type=self.device.type, dtype=dtype):
                 vc_mel = eng["model"].cfm.inference(
                     cat_cond,
-                    torch.LongTensor([cat_cond.size(1)]).to(self.device),
+                    cat_len,
                     self.mel2,
                     style_cond,
                     None,
@@ -483,9 +501,7 @@ class StreamingAccentConverter:
         # SOLA phase-aligned overlap-add crossfade
         conv_in = infer_wav[None, None, : self.sola_buffer_frame + self.sola_search_frame]
         cor_nom = F.conv1d(conv_in, self.sola_buffer[None, None, :])
-        cor_den = torch.sqrt(
-            F.conv1d(conv_in * conv_in, torch.ones(1, 1, self.sola_buffer_frame, device=self.device)) + 1e-8
-        )
+        cor_den = torch.sqrt(F.conv1d(conv_in * conv_in, self._sola_ones) + 1e-8)
         score = cor_nom[0, 0] / cor_den[0, 0]
         if score.numel() > 1:
             _, idx = torch.max(score, dim=0)
@@ -498,7 +514,6 @@ class StreamingAccentConverter:
         aligned[: self.sola_buffer_frame] += self.sola_buffer * self.fade_out
         self.sola_buffer.copy_(aligned[self.block_frame : self.block_frame + self.sola_buffer_frame])
         out_np = aligned[: self.block_frame].clamp(-1.0, 1.0).cpu().numpy()
-        sync_device(self.device)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return out_np, elapsed_ms, active
 
@@ -566,7 +581,10 @@ class StreamingAccentConverterV2:
         self.skip_tail_frames = self.extra_frame_right // self.zc
 
         self.ring_16k = torch.zeros(self.input_len_16k, dtype=torch.float32, device=self.device)
+        self._ring_shift = torch.empty(self.input_len_16k - self.block_frame_16k, dtype=torch.float32, device=self.device)
         self.sola_buffer = torch.zeros(self.sola_buffer_frame, dtype=torch.float32, device=self.device)
+        self._sola_ones = torch.ones(1, 1, self.sola_buffer_frame, device=self.device)
+        self._silence_wav = torch.zeros(self.block_frame + self.sola_buffer_frame + self.sola_search_frame, device=self.device)
         self.fade_in = torch.sin(0.5 * np.pi * torch.linspace(0.0, 1.0, self.sola_buffer_frame, device=self.device)) ** 2
         self.fade_out = 1.0 - self.fade_in
 
@@ -582,6 +600,12 @@ class StreamingAccentConverterV2:
             with torch.autocast(device_type=self.device.type, dtype=self.dtype):
                 self.ref_wide = self.vc._process_content_features(ref_16k, is_narrow=False)
                 self.ref_style = self.vc.compute_style(ref_16k)
+                ref_f = self.ref_style.float()
+                self._ref_style_norm = ref_f.norm(dim=-1, keepdim=True)
+                self._ref_style_unit = F.normalize(ref_f, dim=-1)
+                if self.voice_preserve > 0.0:
+                    warm_tail = torch.zeros(1, min(self.input_len_16k, 16000), dtype=torch.float32, device=self.device)
+                    _ = self.vc.compute_style(warm_tail)
                 self.prompt_cond, _ = self.vc.cfm_length_regulator(
                     self.ref_wide, ylens=torch.LongTensor([self.ref_mel_len]).to(self.device)
                 )
@@ -591,6 +615,10 @@ class StreamingAccentConverterV2:
                 else:
                     self.tgt_narrow_reduced = None
 
+        total_frames = self.skip_head_frames + self.return_frames + self.skip_tail_frames - self.ce_dit_diff_frames
+        target_mel_frames = int(total_frames / 50.0 * self.sr // self.hop)
+        self._target_len = torch.LongTensor([target_mel_frames]).to(self.device)
+        self._cat_len = torch.LongTensor([self.prompt_cond.size(1) + target_mel_frames]).to(self.device)
         self.hang_blocks = 0
 
     @property
@@ -605,10 +633,11 @@ class StreamingAccentConverterV2:
     def process_block(self, block_16k_np):
         """Real-time SOLA streaming block for v2 CFM-only mode (convert_style=False)."""
         t0 = time.perf_counter()
-        rms = float(np.sqrt(np.mean(block_16k_np * block_16k_np))) if block_16k_np.size else 0.0
+        rms = float(np.sqrt(float(np.dot(block_16k_np, block_16k_np)) / block_16k_np.size)) if block_16k_np.size else 0.0
         chunk_t = torch.from_numpy(block_16k_np.astype(np.float32, copy=False)).to(self.device)
-        self.ring_16k = torch.roll(self.ring_16k, shifts=-self.block_frame_16k)
-        self.ring_16k[-self.block_frame_16k :] = chunk_t
+        self._ring_shift.copy_(self.ring_16k[self.block_frame_16k :])
+        self.ring_16k[: -self.block_frame_16k].copy_(self._ring_shift)
+        self.ring_16k[-self.block_frame_16k :].copy_(chunk_t)
 
         active = rms >= self.silence_rms
         if active:
@@ -618,14 +647,14 @@ class StreamingAccentConverterV2:
             active = True
 
         if not active:
-            infer_wav = torch.zeros(self.block_frame + self.sola_buffer_frame + self.sola_search_frame, device=self.device)
+            infer_wav = self._silence_wav
         else:
             style_cond = self.ref_style
             if self.voice_preserve > 0.0:
                 self._caller_active_blocks += 1
-                if self._caller_active_blocks >= 2 and (self._caller_style is None or self._caller_active_blocks % 5 == 0):
+                if self._caller_active_blocks in (2, 6, 11) or (self._caller_active_blocks > 11 and self._caller_active_blocks % 35 == 0):
                     try:
-                        tail_16k = self.ring_16k[-min(self.ring_16k.numel(), 24000) :]
+                        tail_16k = self.ring_16k[-min(self.ring_16k.numel(), 16000) :]
                         if float(torch.sqrt(torch.mean(tail_16k * tail_16k))) >= self.silence_rms:
                             with torch.autocast(device_type=self.device.type, dtype=self.dtype):
                                 emb = self.vc.compute_style(tail_16k.unsqueeze(0))
@@ -637,19 +666,17 @@ class StreamingAccentConverterV2:
                         pass
                 if self._caller_style is not None:
                     w = self.voice_preserve
-                    ref_f = self.ref_style.float()
-                    blended = w * F.normalize(self._caller_style, dim=-1) + (1.0 - w) * F.normalize(ref_f, dim=-1)
-                    style_cond = (F.normalize(blended, dim=-1) * ref_f.norm(dim=-1, keepdim=True)).to(self.ref_style.dtype)
+                    blended = w * F.normalize(self._caller_style, dim=-1) + (1.0 - w) * self._ref_style_unit
+                    style_cond = (F.normalize(blended, dim=-1) * self._ref_style_norm).to(self.ref_style.dtype)
             with torch.autocast(device_type=self.device.type, dtype=self.dtype):
                 wide = self.vc._process_content_features(self.ring_16k.unsqueeze(0), is_narrow=False)
                 wide = wide[:, self.ce_dit_diff_frames :]
-                total_frames = self.skip_head_frames + self.return_frames + self.skip_tail_frames - self.ce_dit_diff_frames
-                target_len = torch.LongTensor([int(total_frames / 50.0 * self.sr // self.hop)]).to(self.device)
-                cond, _ = self.vc.cfm_length_regulator(wide, ylens=target_len)
+                cond, _ = self.vc.cfm_length_regulator(wide, ylens=self._target_len)
                 cat_cond = torch.cat([self.prompt_cond, cond], dim=1)
+                cat_len = self._cat_len if cat_cond.size(1) == int(self._cat_len.item()) else torch.LongTensor([cat_cond.size(1)]).to(self.device)
                 vc_mel = self.vc.cfm.inference(
                     cat_cond,
-                    torch.LongTensor([cat_cond.size(1)]).to(self.device),
+                    cat_len,
                     self.ref_mel,
                     style_cond,
                     self.diffusion_steps,
@@ -670,9 +697,7 @@ class StreamingAccentConverterV2:
 
         conv_in = infer_wav[None, None, : self.sola_buffer_frame + self.sola_search_frame]
         cor_nom = F.conv1d(conv_in, self.sola_buffer[None, None, :])
-        cor_den = torch.sqrt(
-            F.conv1d(conv_in * conv_in, torch.ones(1, 1, self.sola_buffer_frame, device=self.device)) + 1e-8
-        )
+        cor_den = torch.sqrt(F.conv1d(conv_in * conv_in, self._sola_ones) + 1e-8)
         score = cor_nom[0, 0] / cor_den[0, 0]
         if score.numel() > 1:
             _, idx = torch.max(score, dim=0)
@@ -685,7 +710,6 @@ class StreamingAccentConverterV2:
         aligned[: self.sola_buffer_frame] += self.sola_buffer * self.fade_out
         self.sola_buffer.copy_(aligned[self.block_frame : self.block_frame + self.sola_buffer_frame])
         out_np = aligned[: self.block_frame].clamp(-1.0, 1.0).cpu().numpy()
-        sync_device(self.device)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         return out_np, elapsed_ms, active
 
@@ -1046,8 +1070,8 @@ def cmd_live(args):
     # Exact sample count per Seed-VC block at each stream's actual sample rate
     in_block = int(round(in_sr * (conv.block_ms / 1000.0)))
     out_block = int(round(out_sr * (conv.block_ms / 1000.0)))
-    in_fifo = _SampleFifo(max_samples=max(in_block * 4, int(in_sr * 1.5)))
-    out_fifo = _SampleFifo(max_samples=max(out_block * 4, int(out_sr * 1.5)), preroll_samples=int(out_sr * 0.06))
+    in_fifo = _SampleFifo(max_samples=max(in_block * 4, int(in_sr * 1.2)))
+    out_fifo = _SampleFifo(max_samples=max(out_block * 4, int(out_sr * 1.2)), preroll_samples=int(out_sr * 0.025))
     stop = False
 
     def halt(_sig, _frame):
@@ -1075,6 +1099,11 @@ def cmd_live(args):
         actual_out_sr = int(round(out_stream.samplerate))
         in_block = int(round(actual_in_sr * (conv.block_ms / 1000.0)))
         out_block = int(round(actual_out_sr * (conv.block_ms / 1000.0)))
+        import math
+        g_in = math.gcd(16000, actual_in_sr)
+        in_up, in_down = 16000 // g_in, actual_in_sr // g_in
+        g_out = math.gcd(actual_out_sr, conv.sr)
+        out_up, out_down = actual_out_sr // g_out, conv.sr // g_out
         sys.stderr.write(
             f"LIVE ACCENT [{args.preset}/{device}]: {in_info['name']} ({actual_in_sr} Hz) -> "
             f"Seed-VC ({conv.sr} Hz, voice_preserve={conv.voice_preserve:.2f}, ~{conv.algorithmic_latency_ms:.0f}ms algo) -> "
@@ -1085,7 +1114,7 @@ def cmd_live(args):
             if mono_in is None:
                 continue
             if actual_in_sr != 16000:
-                chunk_16k = sp_signal.resample_poly(mono_in, 16000, actual_in_sr).astype(np.float32)
+                chunk_16k = sp_signal.resample_poly(mono_in, in_up, in_down).astype(np.float32)
             else:
                 chunk_16k = mono_in
             if len(chunk_16k) < conv.block_frame_16k:
@@ -1094,9 +1123,7 @@ def cmd_live(args):
                 chunk_16k = chunk_16k[: conv.block_frame_16k]
             out_model, ms, active = conv.process_block(chunk_16k)
             if conv.sr != actual_out_sr:
-                import math
-                g = math.gcd(actual_out_sr, conv.sr)
-                out_play = sp_signal.resample_poly(out_model, actual_out_sr // g, conv.sr // g).astype(np.float32)
+                out_play = sp_signal.resample_poly(out_model, out_up, out_down).astype(np.float32)
             else:
                 out_play = out_model.astype(np.float32, copy=False)
             out_fifo.push(out_play)

@@ -34,7 +34,7 @@ function recordingRow(x,date){
       del.onclick=()=>{
         const confirmBtn=el('button','danger','Confirm delete'); confirmBtn.type='button';
         const cancelBtn=el('button','','Cancel'); cancelBtn.type='button';
-        const timer=typeof setTimeout==='function'?setTimeout(()=>renderDefaultActions(),6000):null;
+        const timer=typeof setTimeout==='function'?setTimeout(()=>{if(actions.isConnected!==false)renderDefaultActions();},6000):null;
         cancelBtn.onclick=()=>{if(timer)clearTimeout(timer);renderDefaultActions();};
         confirmBtn.onclick=async()=>{
           if(timer)clearTimeout(timer);

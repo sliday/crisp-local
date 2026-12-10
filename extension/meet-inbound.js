@@ -92,9 +92,9 @@
     if (sr === 48000) return mono;
     const outLen = Math.max(1, Math.round(n * 48000 / sr));
     const resampled = new Float32Array(outLen);
-    const ratio = (n - 1) / Math.max(1, outLen - 1);
+    const ratio = n / outLen;
     for (let i = 0; i < outLen; i++) {
-      const pos = i * ratio, idx = Math.floor(pos), frac = pos - idx;
+      const pos = i * ratio, idx = Math.min(n - 1, Math.floor(pos)), frac = pos - idx;
       const a = mono[idx], b = mono[Math.min(n - 1, idx + 1)];
       resampled[i] = a + (b - a) * frac;
     }
@@ -258,12 +258,28 @@
         clearTimeout(s.deadline);
         s.running = true;
         s.lastPCM = clock();
-        // Keep remote timeline aligned during remote mute/DTX when live receivers pause emitting frames.
+        // Keep remote timeline aligned during remote mute/DTX and flush short tail bursts (<batch).
         s.mixTimer = setInterval(() => {
           if (!s.running || s !== session || !s.reported) return;
           if (roomHere() !== s.room) return finish(s,'room-changed');
           flushDirectMix(s);
           const t = clock();
+          if (t - s.lastPCM >= 150 && s.unacked.length < maxInFlight) {
+            let hasStaleTail = false;
+            for (const v of s.sources.values()) {
+              if (v.buffered > 0 && t - v.lastFrameAt >= 100) { hasStaleTail = true; break; }
+            }
+            if (hasStaleTail) {
+              const mixed = new Float32Array(batch);
+              for (const v of s.sources.values()) if (v.buffered > 0) takeTrackSamples(v, batch, mixed);
+              for (let i = 0; i < batch; i++) {
+                if (mixed[i] > 1) mixed[i] = 1; else if (mixed[i] < -1) mixed[i] = -1;
+              }
+              s.lastPCM = t; s.unacked.push(t);
+              send(s,{type:'pcm',samples:mixed},[mixed.buffer]);
+              return;
+            }
+          }
           if (t - s.lastPCM >= 250 && s.unacked.length === 0) {
             const silence = new Float32Array(batch);
             s.lastPCM = t; s.unacked.push(t);

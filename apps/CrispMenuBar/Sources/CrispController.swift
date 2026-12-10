@@ -37,7 +37,7 @@ enum SpeakerMode: String, CaseIterable, Identifiable {
         switch self {
         case .deepfilter3: return "DeepFilterNet3 (Best Denoise)"
         case .rnnoise: return "RNNoise (Ultra-low 15 ms)"
-        case .accentFast: return "EN Accent — Fast (~370 ms)"
+        case .accentFast: return "EN Accent — Fast (~300 ms)"
         case .accentV2: return "EN Accent — v2 (~635 ms)"
         case .accentClarity: return "EN Accent — Clarity (~670 ms)"
         }
@@ -77,6 +77,8 @@ final class CrispController: ObservableObject {
 
     private var micProc: Process?
     private var speakerProc: Process?
+    private var micPipe: Pipe?
+    private var speakerPipe: Pipe?
     private var activeMicUID: String?
     private var activeSpeakerUID: String?
     private var pollTimer: Timer?
@@ -403,11 +405,17 @@ final class CrispController: ObservableObject {
             proc.standardError = pipe
             pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
                 let data = handle.availableData
-                guard !data.isEmpty, let line = String(data: data, encoding: .utf8) else { return }
+                if data.isEmpty {
+                    handle.readabilityHandler = nil
+                    try? handle.close()
+                    return
+                }
+                guard let line = String(data: data, encoding: .utf8) else { return }
                 Task { @MainActor in self?.parseMicStderr(line) }
             }
             do {
                 try proc.run()
+                micPipe = pipe
                 micProc = proc
                 activeMicUID = dev.uid
                 micLive = true
@@ -436,10 +444,25 @@ final class CrispController: ObservableObject {
                 proc.arguments = ["run", "--output", dev.uid, "--consent"]
             }
             proc.currentDirectoryURL = URL(fileURLWithPath: repoRoot)
+            let pipe = Pipe()
             proc.standardOutput = FileHandle.nullDevice
-            proc.standardError = FileHandle.nullDevice
+            proc.standardError = pipe
+            pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+                let data = handle.availableData
+                if data.isEmpty {
+                    handle.readabilityHandler = nil
+                    try? handle.close()
+                    return
+                }
+                guard let text = String(data: data, encoding: .utf8) else { return }
+                if text.contains("Error:") || text.contains("Traceback") || text.contains("RuntimeError") {
+                    let summary = text.split(separator: "\n").last.map(String.init) ?? text
+                    Task { @MainActor in self?.lastBanner = "Speaker: \(summary.prefix(120))" }
+                }
+            }
             do {
                 try proc.run()
+                speakerPipe = pipe
                 speakerProc = proc
                 activeSpeakerUID = dev.uid
                 speakerLive = true
@@ -470,11 +493,14 @@ final class CrispController: ObservableObject {
 
     private func stopHelper(side: String, removeAlias shouldRemove: Bool) {
         if side == "mic" {
+            micPipe?.fileHandleForReading.readabilityHandler = nil
+            try? micPipe?.fileHandleForReading.close()
+            micPipe = nil
             if let p = micProc {
                 if p.isRunning {
                     p.terminate()
-                    let deadline = Date().addingTimeInterval(1.2)
-                    while p.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.04) }
+                    let deadline = Date().addingTimeInterval(0.6)
+                    while p.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
                     if p.isRunning { kill(p.processIdentifier, SIGKILL) }
                 }
                 micProc = nil
@@ -484,11 +510,14 @@ final class CrispController: ObservableObject {
             micActivityLevel = 0
             if shouldRemove { removeAlias(side: "mic") }
         } else {
+            speakerPipe?.fileHandleForReading.readabilityHandler = nil
+            try? speakerPipe?.fileHandleForReading.close()
+            speakerPipe = nil
             if let p = speakerProc {
                 if p.isRunning {
                     p.terminate()
-                    let deadline = Date().addingTimeInterval(1.2)
-                    while p.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.04) }
+                    let deadline = Date().addingTimeInterval(0.6)
+                    while p.isRunning && Date() < deadline { Thread.sleep(forTimeInterval: 0.02) }
                     if p.isRunning { kill(p.processIdentifier, SIGKILL) }
                 }
                 speakerProc = nil

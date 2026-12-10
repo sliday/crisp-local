@@ -90,6 +90,9 @@ class DeepFilter3Stream:
         # Reusable contiguous C-order buffers for zero-allocation hot path
         self._in_buf = np.zeros(self.frame_length, dtype=np.float32)
         self._out_buf = np.zeros(self.frame_length, dtype=np.float32)
+        self._gain_buf = np.empty(self.frame_length, dtype=np.float32)
+        self._interleaved_out = np.empty((self.frame_length, self.channels), dtype=np.float32)
+        self._inv_frame_len = 1.0 / float(self.frame_length)
         self._in_ptr = self._in_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         self._out_ptr = self._out_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
 
@@ -104,10 +107,10 @@ class DeepFilter3Stream:
         self._ramp = np.linspace(0.0, 1.0, self.frame_length, dtype=np.float32)
 
     def _postprocess_mono(self, in_480: np.ndarray, out_480: np.ndarray, lsnr_db: float, ch: int) -> np.ndarray:
-        in_rms_cur = float(np.sqrt(np.mean(in_480 * in_480)))
+        in_rms_cur = math.sqrt(float(np.dot(in_480, in_480)) * self._inv_frame_len)
         in_rms_aligned = self._in_rms_ring[ch][0]
         self._in_rms_ring[ch].append(in_rms_cur)
-        rms = float(np.sqrt(np.mean(out_480 * out_480)))
+        rms = math.sqrt(float(np.dot(out_480, out_480)) * self._inv_frame_len)
 
         # Frame energy reduction applied by DF3 (aligned for 30 ms delay):
         # Clean/whisper/Bluetooth speech has ~0-4 dB reduction; noise-only bark/siren has >12 dB reduction.
@@ -167,7 +170,10 @@ class DeepFilter3Stream:
         self._res_gain[ch] = nxt
         if abs(prev - 1.0) < 1e-4 and abs(nxt - 1.0) < 1e-4:
             return out_480
-        return out_480 * (prev + (nxt - prev) * self._ramp)
+        np.multiply(self._ramp, nxt - prev, out=self._gain_buf)
+        self._gain_buf += prev
+        np.multiply(out_480, self._gain_buf, out=out_480)
+        return out_480
 
     @staticmethod
     def _load_lib(path: Path) -> ctypes.CDLL:
@@ -198,7 +204,7 @@ class DeepFilter3Stream:
 
     def process_interleaved_frame(self, block: np.ndarray) -> tuple[np.ndarray, float]:
         """Process shape (480, channels) float32 block, returning enhanced (480, channels) and mean LSNR."""
-        out = np.empty((self.frame_length, self.channels), dtype=np.float32)
+        out = self._interleaved_out
         lsnr_sum = 0.0
         for ch in range(self.channels):
             np.copyto(self._in_buf, block[:, ch], casting="unsafe")
@@ -314,10 +320,12 @@ class StreamingResampler:
 class AudioFifo:
     """Thread-safe sample FIFO with preroll priming and click-free underrun/overrun recovery."""
 
-    def __init__(self, channels: int, max_frames: int, preroll_frames: int = 0) -> None:
+    def __init__(self, channels: int, max_frames: int, preroll_frames: int = 0, reprime_frames: Optional[int] = None) -> None:
         self.channels = int(channels)
         self.max_frames = int(max_frames)
         self.preroll_frames = int(max(0, preroll_frames))
+        self._active_preroll = self.preroll_frames
+        self.reprime_frames = self.preroll_frames if reprime_frames is None else int(max(0, min(preroll_frames, reprime_frames)))
         self._primed = self.preroll_frames == 0
         self._need_fade_in = False
         self._chunks: deque[np.ndarray] = deque()
@@ -330,11 +338,11 @@ class AudioFifo:
     def push(self, block: np.ndarray) -> None:
         if block.shape[0] == 0:
             return
-        arr = np.ascontiguousarray(block, dtype=np.float32)
+        arr = np.array(block, dtype=np.float32, copy=True, order="C")
         with self._not_empty:
             self._chunks.append(arr)
             self._total += arr.shape[0]
-            if not self._primed and self._total >= self.preroll_frames:
+            if not self._primed and self._total >= self._active_preroll:
                 self._primed = True
                 self._need_fade_in = True
             if self._total > self.max_frames:
@@ -373,7 +381,8 @@ class AudioFifo:
             if not self._primed or self._total == 0:
                 if self._primed:
                     self.underruns += 1
-                    if self.preroll_frames > 0:
+                    if self.reprime_frames > 0:
+                        self._active_preroll = self.reprime_frames
                         self._primed = False
                 return np.zeros((frames, self.channels), dtype=np.float32)
             avail = min(frames, self._total)
@@ -390,7 +399,8 @@ class AudioFifo:
                 if fade_n > 1:
                     ramp = np.linspace(1.0, 0.0, fade_n, dtype=np.float32)[:, np.newaxis]
                     data[avail - fade_n : avail] *= ramp
-                if self.preroll_frames > 0:
+                if self.reprime_frames > 0:
+                    self._active_preroll = self.reprime_frames
                     self._primed = False
                 pad = np.zeros((frames - avail, self.channels), dtype=np.float32)
                 return np.concatenate([data, pad], axis=0)
@@ -707,14 +717,16 @@ def cmd_live(args: argparse.Namespace) -> int:
         in_resampler = StreamingResampler(in_sr, SAMPLE_RATE, proc_ch)
         out_resampler = StreamingResampler(SAMPLE_RATE, out_sr, proc_ch)
 
-        # Jitter-safe bounded FIFOs + preroll priming prevent Bluetooth SCO underrun clicks
-        preroll_sec = 0.060 if is_bt_rate else 0.025
-        fifo_max_sec = 0.240 if is_bt_rate else 0.140
+        # Low-latency bounded FIFOs: 10 ms wired / 35 ms BT preroll + 15 ms fast jitter recovery
+        preroll_sec = 0.035 if is_bt_rate else 0.010
+        reprime_sec = 0.015 if is_bt_rate else 0.010
+        fifo_max_sec = 0.200 if is_bt_rate else 0.100
         in_fifo = AudioFifo(channels=proc_ch, max_frames=int(in_sr * fifo_max_sec))
         out_fifo = AudioFifo(
             channels=proc_ch,
             max_frames=int(out_sr * fifo_max_sec),
             preroll_frames=int(out_sr * preroll_sec),
+            reprime_frames=int(out_sr * reprime_sec),
         )
 
         stop_event = threading.Event()
