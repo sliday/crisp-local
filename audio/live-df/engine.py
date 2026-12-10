@@ -56,12 +56,14 @@ class DeepFilter3Stream:
         channels: int = 1,
         atten_lim_db: float = 100.0,
         post_filter_beta: float = 0.02,
+        focus: bool = True,
     ) -> None:
         if channels < 1:
             raise ValueError(f"channels must be >= 1, got {channels}")
         self.channels = int(channels)
         self.atten_lim_db = float(atten_lim_db)
         self.post_filter_beta = float(post_filter_beta)
+        self.focus = bool(focus)
         self.assets = runtime_assets()
         self._lib = self._load_lib(self.assets.library_path)
         self._states: list[ctypes.c_void_p] = []
@@ -91,7 +93,7 @@ class DeepFilter3Stream:
         self._in_ptr = self._in_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         self._out_ptr = self._out_buf.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
 
-        # Iter 2-8: LSNR + DF-reduction residual suppressor + smoothed adaptive near-field voice expander
+        # Pump-free residual noise gate + optional gentle near-field voice focus
         self._res_gain = [1.0 for _ in range(self.channels)]
         self._res_hold = [0 for _ in range(self.channels)]
         self._nf_voice_ref = [0.0 for _ in range(self.channels)]
@@ -108,56 +110,62 @@ class DeepFilter3Stream:
         rms = float(np.sqrt(np.mean(out_480 * out_480)))
 
         # Frame energy reduction applied by DF3 (aligned for 30 ms delay):
-        # Clean/whisper speech has ~0-2 dB reduction; noise-only babble/bark has >12 dB reduction.
+        # Clean/whisper/Bluetooth speech has ~0-4 dB reduction; noise-only bark/siren has >12 dB reduction.
         df_red_db = 20.0 * math.log10(max(in_rms_aligned, 1e-6) / max(rms, 1e-6)) if in_rms_aligned > 1e-4 else 0.0
 
-        # 1. DF3 neural LSNR + reduction-ratio residual noise gate
-        speech_like = (lsnr_db >= 2.5) and (df_red_db < 10.0)
+        # 1. Conservative neural LSNR + DF3-reduction residual noise gate.
+        # Only attenuates confirmed non-speech noise (negative LSNR or heavy DF3 stripping);
+        # never pumps normal or narrowband Bluetooth speech.
+        speech_like = (lsnr_db >= 0.0) and (df_red_db < 12.0)
         if speech_like:
-            self._res_hold[ch] = 18  # 180 ms hang preserves soft consonant tails
+            self._res_hold[ch] = 30  # 300 ms hang preserves soft syllable tails & inter-word pauses
             lsnr_target = 1.0
         elif self._res_hold[ch] > 0:
             self._res_hold[ch] -= 1
             lsnr_target = 1.0
         else:
-            frac_lsnr = max(0.0, min(1.0, (lsnr_db + 6.5) / 9.0))
-            t_lsnr = 0.02 + 0.98 * (frac_lsnr ** 3)
-            # If DF3 already stripped >=10 dB (>90% noise energy), smoothly suppress residual murmur
-            frac_red = max(0.0, min(1.0, (18.5 - df_red_db) / 8.5))
-            t_red = 0.02 + 0.98 * (frac_red ** 2)
+            frac_lsnr = max(0.0, min(1.0, (lsnr_db + 8.0) / 8.0))
+            t_lsnr = 0.03 + 0.97 * (frac_lsnr ** 2)
+            # Only suppress residual murmur when DF3 already stripped >=12 dB (>94% noise energy)
+            frac_red = max(0.0, min(1.0, (20.0 - df_red_db) / 8.0))
+            t_red = 0.03 + 0.97 * (frac_red ** 2)
             lsnr_target = min(t_lsnr, t_red)
 
-        # 2. Adaptive near-field voice expander with smoothed envelope
-        env = self._nf_env[ch]
-        env = env + (0.45 if rms > env else 0.25) * (rms - env)
-        self._nf_env[ch] = env
-
-        vref = self._nf_voice_ref[ch]
-        if speech_like and env > vref:
-            vref = min(0.25, vref + 0.16 * (env - vref))
-        else:
-            vref *= 0.9994  # ~16s decay keeps primary voice anchored across pauses
-        self._nf_voice_ref[ch] = vref
-
+        # 2. Optional gentle near-field focus (microphone path only; disabled for Speaker).
+        # Threshold sits ~13 dB below tracked conversational level with 350 ms hang and gentle
+        # slope so natural -10 dB voice dips stay at unity gain while distant background voices duck smoothly.
         nf_target = 1.0
-        if vref > 0.008:
-            thresh = vref * 0.45  # ~7 dB below primary near-field speech envelope
-            if env >= thresh and lsnr_db >= 0.0:
-                self._nf_hold[ch] = 18  # 180 ms hang preserves soft syllables
-                nf_target = 1.0
-            elif self._nf_hold[ch] > 0:
-                self._nf_hold[ch] -= 1
-                nf_target = 1.0
+        if self.focus:
+            env = self._nf_env[ch]
+            env = env + (0.35 if rms > env else 0.12) * (rms - env)
+            self._nf_env[ch] = env
+
+            vref = self._nf_voice_ref[ch]
+            if speech_like and env > vref:
+                vref = min(0.22, vref + 0.08 * (env - vref))
             else:
-                ratio = env / max(thresh, 1e-6)
-                nf_target = max(0.03, min(1.0, ratio ** 3.8))
+                vref *= 0.9988  # ~8s decay tracks conversational level without locking out soft speech
+            self._nf_voice_ref[ch] = vref
+
+            if vref > 0.015:
+                thresh = vref * 0.26  # ~11.7 dB below primary speech: spares -10 dB dips, ducks distant voices
+                if env >= thresh and lsnr_db >= -1.0:
+                    self._nf_hold[ch] = 32  # 320 ms hang keeps conversational cadence smooth
+                    nf_target = 1.0
+                elif self._nf_hold[ch] > 0:
+                    self._nf_hold[ch] -= 1
+                    nf_target = 1.0
+                else:
+                    ratio = env / max(thresh, 1e-6)
+                    nf_target = max(0.10, min(1.0, ratio ** 2.4))
 
         target = min(lsnr_target, nf_target)
         prev = self._res_gain[ch]
-        coeff = 0.92 if target > prev else 0.28
+        # Fast, smooth attack (~25 ms) and gentle release (~120 ms) eliminate audible pumping
+        coeff = 0.45 if target > prev else 0.10
         nxt = prev + coeff * (target - prev)
         self._res_gain[ch] = nxt
-        if prev == 1.0 and nxt == 1.0:
+        if abs(prev - 1.0) < 1e-4 and abs(nxt - 1.0) < 1e-4:
             return out_480
         return out_480 * (prev + (nxt - prev) * self._ramp)
 
@@ -304,11 +312,14 @@ class StreamingResampler:
 
 
 class AudioFifo:
-    """Thread-safe sample FIFO for float32 arrays of shape (N, channels)."""
+    """Thread-safe sample FIFO with preroll priming and click-free underrun/overrun recovery."""
 
-    def __init__(self, channels: int, max_frames: int) -> None:
+    def __init__(self, channels: int, max_frames: int, preroll_frames: int = 0) -> None:
         self.channels = int(channels)
         self.max_frames = int(max_frames)
+        self.preroll_frames = int(max(0, preroll_frames))
+        self._primed = self.preroll_frames == 0
+        self._need_fade_in = False
         self._chunks: deque[np.ndarray] = deque()
         self._total = 0
         self._lock = threading.Lock()
@@ -323,8 +334,13 @@ class AudioFifo:
         with self._not_empty:
             self._chunks.append(arr)
             self._total += arr.shape[0]
+            if not self._primed and self._total >= self.preroll_frames:
+                self._primed = True
+                self._need_fade_in = True
             if self._total > self.max_frames:
-                excess = self._total - self.max_frames
+                # Trim down to ~half capacity so small bursts don't immediately re-overrun
+                target = max(self.preroll_frames, self.max_frames // 2)
+                excess = max(0, self._total - target)
                 self._drop_locked(excess)
                 self.overruns += 1
             self._not_empty.notify()
@@ -354,13 +370,28 @@ class AudioFifo:
 
     def pop_nowait_padded(self, frames: int) -> np.ndarray:
         with self._lock:
-            if self._total == 0:
-                self.underruns += 1
+            if not self._primed or self._total == 0:
+                if self._primed:
+                    self.underruns += 1
+                    if self.preroll_frames > 0:
+                        self._primed = False
                 return np.zeros((frames, self.channels), dtype=np.float32)
             avail = min(frames, self._total)
             data = self._take_locked(avail)
+            if self._need_fade_in:
+                fade_n = min(avail, 128)
+                if fade_n > 1:
+                    ramp = np.linspace(0.0, 1.0, fade_n, dtype=np.float32)[:, np.newaxis]
+                    data[:fade_n] *= ramp
+                self._need_fade_in = False
             if avail < frames:
                 self.underruns += 1
+                fade_n = min(avail, 64)
+                if fade_n > 1:
+                    ramp = np.linspace(1.0, 0.0, fade_n, dtype=np.float32)[:, np.newaxis]
+                    data[avail - fade_n : avail] *= ramp
+                if self.preroll_frames > 0:
+                    self._primed = False
                 pad = np.zeros((frames - avail, self.channels), dtype=np.float32)
                 return np.concatenate([data, pad], axis=0)
             return data
@@ -613,6 +644,14 @@ def _resolve_device(sd_mod, spec: Optional[str], is_input: bool) -> tuple[int, d
 
 def _pick_stream_rate(sd_mod, device_idx: int, channels: int, default_sr: int, is_input: bool) -> int:
     check_fn = sd_mod.check_input_settings if is_input else sd_mod.check_output_settings
+    # Open Bluetooth/HFP and hardware devices at their native default_sr first to avoid
+    # CoreAudio AUHAL software-converter jitter on 16/24 kHz Bluetooth headsets (e.g. AirPods).
+    if default_sr >= 8000:
+        try:
+            check_fn(device=device_idx, channels=channels, samplerate=int(default_sr), dtype="float32")
+            return int(default_sr)
+        except Exception:
+            pass
     try:
         check_fn(device=device_idx, channels=channels, samplerate=SAMPLE_RATE, dtype="float32")
         return SAMPLE_RATE
@@ -637,19 +676,28 @@ def cmd_live(args: argparse.Namespace) -> int:
     in_sr = _pick_stream_rate(sd, in_idx, in_ch, int(round(in_info["default_samplerate"])), is_input=True)
     out_sr = _pick_stream_rate(sd, out_idx, out_ch, int(round(out_info["default_samplerate"])), is_input=False)
 
-    block_ms = float(args.frame_ms)
-    in_block = max(128, int(round(in_sr * (block_ms / 1000.0))))
-    out_block = max(128, int(round(out_sr * (block_ms / 1000.0))))
+    # Auto-disable near-field voice focus on the Speaker path (BlackHole 16ch input) so
+    # multiple remote callers at different volumes are never ducked against each other.
+    is_speaker_path = "blackhole 16ch" in str(in_info.get("name", "")).lower()
+    use_focus = (not is_speaker_path) and (not getattr(args, "no_focus", False))
+
+    # Bluetooth HFP inputs (<44.1 kHz) deliver irregular 15-30 ms SCO bursts; use native
+    # hardware blocksize (0) and larger jitter-absorbing preroll/FIFO to eliminate dropouts.
+    is_bt_rate = in_sr < 44100 or out_sr < 44100
+    in_block = 0 if is_bt_rate else max(128, int(round(in_sr * (float(args.frame_ms) / 1000.0))))
+    out_block = 0 if is_bt_rate else max(128, int(round(out_sr * (float(args.frame_ms) / 1000.0))))
+    stream_latency = "high" if is_bt_rate else "low"
 
     sys.stderr.write(
         f"Loading DeepFilterNet3 ({MODEL_VERSION}, atten_lim={args.atten_lim:.0f} dB, "
-        f"pf_beta={args.post_filter_beta:.2f}, ch={proc_ch})...\n"
+        f"pf_beta={args.post_filter_beta:.2f}, focus={use_focus}, ch={proc_ch})...\n"
     )
 
     with DeepFilter3Stream(
         channels=proc_ch,
         atten_lim_db=args.atten_lim,
         post_filter_beta=args.post_filter_beta,
+        focus=use_focus,
     ) as df:
         # Warm up kernels on silent frames before opening CoreAudio streams
         z = np.zeros((FRAME_LENGTH, proc_ch), dtype=np.float32)
@@ -659,9 +707,15 @@ def cmd_live(args: argparse.Namespace) -> int:
         in_resampler = StreamingResampler(in_sr, SAMPLE_RATE, proc_ch)
         out_resampler = StreamingResampler(SAMPLE_RATE, out_sr, proc_ch)
 
-        # Bounded FIFOs (max ~80 ms) prevent unbounded latency drift across separate clock domains
-        in_fifo = AudioFifo(channels=proc_ch, max_frames=int(in_sr * 0.08))
-        out_fifo = AudioFifo(channels=proc_ch, max_frames=int(out_sr * 0.08))
+        # Jitter-safe bounded FIFOs + preroll priming prevent Bluetooth SCO underrun clicks
+        preroll_sec = 0.060 if is_bt_rate else 0.025
+        fifo_max_sec = 0.240 if is_bt_rate else 0.140
+        in_fifo = AudioFifo(channels=proc_ch, max_frames=int(in_sr * fifo_max_sec))
+        out_fifo = AudioFifo(
+            channels=proc_ch,
+            max_frames=int(out_sr * fifo_max_sec),
+            preroll_frames=int(out_sr * preroll_sec),
+        )
 
         stop_event = threading.Event()
 
@@ -715,7 +769,7 @@ def cmd_live(args: argparse.Namespace) -> int:
                 samplerate=in_sr,
                 blocksize=in_block,
                 dtype="float32",
-                latency="low",
+                latency=stream_latency,
                 callback=in_cb,
             ),
             sd.OutputStream(
@@ -724,7 +778,7 @@ def cmd_live(args: argparse.Namespace) -> int:
                 samplerate=out_sr,
                 blocksize=out_block,
                 dtype="float32",
-                latency="low",
+                latency=stream_latency,
                 callback=out_cb,
             ),
         ):
@@ -791,6 +845,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--frame-ms", type=float, default=10.0, help="Audio callback block size in ms for --live (default: 10)")
     ap.add_argument("--atten-lim", type=float, default=100.0, help="Max noise attenuation in dB (default: 100 = full)")
     ap.add_argument("--post-filter-beta", type=float, default=0.02, help="Post-filter strength (0.0 disables, default: 0.02)")
+    ap.add_argument("--no-focus", action="store_true", help="Disable near-field voice focus (pure DeepFilterNet3 + residual gate)")
     return ap
 
 
