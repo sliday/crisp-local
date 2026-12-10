@@ -32,7 +32,12 @@ uv pip install --python .venv/bin/python \
   "soundfile>=0.12" \
   "sounddevice>=0.5"
 
-chmod +x "$ROOT/crisp-df" "$ROOT/engine.py" "$ROOT/setup.sh"
+chmod +x "$ROOT/crisp-df" "$ROOT/engine.py" "$ROOT/setup.sh" "$ROOT/native/build.sh"
+
+if command -v cargo >/dev/null 2>&1 && [ -x "$ROOT/native/build.sh" ]; then
+  echo "Building native Rust CoreAudio DeepFilterNet3 engine (target-cpu=native)..."
+  "$ROOT/native/build.sh"
+fi
 
 echo "Verifying cached DeepFilterNet3 runtime offline..."
 "$ROOT/crisp-df" --check

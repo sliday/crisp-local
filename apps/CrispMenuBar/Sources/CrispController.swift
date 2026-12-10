@@ -116,8 +116,10 @@ final class CrispController: ObservableObject {
     }
 
     var dfReady: Bool {
-        FileManager.default.isExecutableFile(atPath: "\(repoRoot)/audio/live-df/crisp-df")
-            && FileManager.default.isExecutableFile(atPath: "\(repoRoot)/audio/live-df/.venv/bin/python")
+        let fm = FileManager.default
+        return fm.isExecutableFile(atPath: "\(repoRoot)/audio/live-df/crisp-df")
+            && (fm.isExecutableFile(atPath: "\(repoRoot)/audio/live-df/native/target/release/crisp-df-native")
+                || fm.isExecutableFile(atPath: "\(repoRoot)/audio/live-df/.venv/bin/python"))
     }
 
     var accentReady: Bool {

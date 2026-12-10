@@ -1,6 +1,9 @@
 #!/bin/sh
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ -x "$ROOT/native/target/release/crisp-df-native" ]; then
+  exec "$ROOT/native/target/release/crisp-df-native" "$@"
+fi
 if [ ! -x "$ROOT/.venv/bin/python" ]; then
   echo "Live DeepFilterNet3 environment not installed yet. Run: $ROOT/setup.sh" >&2
   exit 1
