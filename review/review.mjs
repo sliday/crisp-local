@@ -54,7 +54,8 @@ export function load(dir) {
     .map((r, i) => ({
       ...r,
       i,
-      text: clean(r.text),
+      rawText: clean(r.text),
+      text: clean(typeof r.cleanText === "string" && r.cleanText.trim() ? r.cleanText : r.text),
       speaker: reviewName(r,meta),
     }))
     .filter((r) => r.text)
@@ -62,6 +63,7 @@ export function load(dir) {
     .map((r, i) => ({ ...r, i: i + 1 }));
   return { meta, rows };
 }
+const ollamaAgent = new http.Agent({ keepAlive: true, maxSockets: 4 });
 // Do not accept arbitrary endpoints, redirects, proxy settings, API keys or cloud model aliases.
 const api = (route, body) =>
   new Promise((resolve, reject) => {
@@ -72,7 +74,7 @@ const api = (route, body) =>
           port: 11434,
           path: route,
           method: "POST",
-          agent: false,
+          agent: ollamaAgent,
           headers: { "Content-Type": "application/json" },
         },
         (res) => {
@@ -221,7 +223,7 @@ export function audited(items, group) {
     if (
       q.length < 5 ||
       q.length > 350 ||
-      !r.text.includes(q) ||
+      (!r.text.includes(q) && !(typeof r.rawText === "string" && r.rawText.includes(q))) ||
       !f.length ||
       f.length > 550
     )
@@ -456,38 +458,49 @@ export async function run(args) {
       const inf = await api("/api/show", { model });
       if (inf.remote_host || inf.remote_model || inf.error)
         throw Error("Remote or unavailable model");
-      for (const group of groups) {
-        const res = await api("/api/chat", {
-          model,
-          stream: false,
-          think: false,
-          format: schema,
-          options: {
-            temperature: 0,
-            seed: 42,
-            num_ctx: 12288,
-            num_predict: 1800,
-          },
-          messages: [
-            { role: "system", content: TASK },
-            {
-              role: "user",
-              content: JSON.stringify(
-                group.map((r) => ({
-                  id: r.i,
-                  speaker: r.speaker,
-                  text: r.text,
-                })),
-              ),
-            },
-          ],
-        });
-        if (res.error || !res.done || res.done_reason === "length")
-          throw Error("Incomplete local model reply");
-        const out = JSON.parse(res.message.content);
-        items.push(...audited(out.items, group));
-        ok++;
-      }
+      const results = new Array(groups.length);
+      let nextIdx = 0;
+      const workers = Math.max(1, Math.min(2, groups.length));
+      await Promise.all(
+        Array.from({ length: workers }, async () => {
+          while (nextIdx < groups.length) {
+            const idx = nextIdx++;
+            const group = groups[idx];
+            const res = await api("/api/chat", {
+              model,
+              stream: false,
+              think: false,
+              keep_alive: "5m",
+              format: schema,
+              options: {
+                temperature: 0,
+                seed: 42,
+                num_ctx: 12288,
+                num_predict: 1800,
+              },
+              messages: [
+                { role: "system", content: TASK },
+                {
+                  role: "user",
+                  content: JSON.stringify(
+                    group.map((r) => ({
+                      id: r.i,
+                      speaker: r.speaker,
+                      text: r.text,
+                    })),
+                  ),
+                },
+              ],
+            });
+            if (res.error || !res.done || res.done_reason === "length")
+              throw Error("Incomplete local model reply");
+            const out = JSON.parse(res.message.content);
+            results[idx] = audited(out.items, group);
+            ok++;
+          }
+        }),
+      );
+      for (const batch of results) if (batch) items.push(...batch);
       status = `Local Ollama ${md(model)}; ${ok}/${groups.length} windows processed. Claims below are model interpretations anchored to ASR quotes, not independently verified facts.`;
     } catch (e) {
       status = `Local review unavailable or incomplete (${ok}/${groups.length} windows processed); no remote fallback. ${ok ? "Items below cover only processed windows." : "No AI conclusions."}`;

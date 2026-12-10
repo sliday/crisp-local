@@ -28,7 +28,15 @@ if [[ "$engine" == "whisper" ]]; then
   [[ -n "$cli" && -x "$cli" ]] || { echo "Missing whisper-cli. Install via: brew install whisper-cpp" >&2; exit 69; }
   wmodel=${CRISP_WHISPER_MODEL:-}
   [[ -n "$wmodel" && -f "$wmodel" && ! -L "$wmodel" ]] || { echo "Missing local Whisper model .bin file. Configure CRISP_WHISPER_MODEL or place a ggml-*.bin model in WhisperModels." >&2; exit 66; }
-  "$cli" -m "$wmodel" -f "$tmp/audio.wav" -l auto -oj -of "$tmp/whisper" --no-prints >/dev/null
+  vad_args=()
+  wdir=$(dirname "$wmodel")
+  for vcand in "$wdir"/ggml-silero-*.bin "$HOME/Library/Application Support/CrispLocal/WhisperModels"/ggml-silero-*.bin; do
+    if [[ -f "$vcand" && ! -L "$vcand" ]]; then
+      vad_args=(--vad -vm "$vcand" -vt 0.45 -vspd 200 -vsd 250 -vp 120)
+      break
+    fi
+  done
+  "$cli" -m "$wmodel" -f "$tmp/audio.wav" -l auto -t 8 -sns -et 2.4 -nth 0.65 "${vad_args[@]}" -oj -of "$tmp/whisper" --no-prints >/dev/null
   node_bin=${CRISP_NODE:-node}
   "$node_bin" -e '
     const fs = require("node:fs");

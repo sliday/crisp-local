@@ -264,7 +264,7 @@ if(micButton) micButton.onclick=async()=>{
 };
 let defaultCleanupPromptText='';
 function syncAsrControls(settings, models){
-  const asrSel=$('asr-engine'), wWrap=$('whisper-model-wrap'), wSel=$('whisper-model'), cSel=$('cleanup-model'), pBox=$('cleanup-prompt');
+  const asrSel=$('asr-engine'), wWrap=$('whisper-model-wrap'), wSel=$('whisper-model'), cSel=$('cleanup-model'), rSel=$('review-model'), pBox=$('cleanup-prompt');
   if(!asrSel||!cSel||!pBox)return;
   if(typeof models.defaultCleanupPrompt==='string'&&models.defaultCleanupPrompt) defaultCleanupPromptText=models.defaultCleanupPrompt;
   asrSel.value=settings.asrEngine==='whisper'?'whisper':'parakeet';
@@ -290,6 +290,20 @@ function syncAsrControls(settings, models){
   }
   cSel.replaceChildren(...cOpts);
   cSel.value=typeof settings.cleanupModel==='string'?settings.cleanupModel:'';
+  if(rSel){
+    const rOpts=[el('option','','Default (gemma4:e4b-mlx)')]; rOpts[0].value='';
+    const rSeen=new Set(['']);
+    for(const m of oList){
+      const o=el('option','',`${m.name}${m.sizeGB?` (${m.sizeGB} GB)`:''}`);
+      o.value=m.name; rOpts.push(o); rSeen.add(m.name);
+    }
+    if(settings.reviewModel&&!rSeen.has(settings.reviewModel)){
+      const o=el('option','',`${settings.reviewModel} (saved)`);
+      o.value=settings.reviewModel; rOpts.push(o);
+    }
+    rSel.replaceChildren(...rOpts);
+    rSel.value=typeof settings.reviewModel==='string'?settings.reviewModel:'';
+  }
   pBox.placeholder=defaultCleanupPromptText||pBox.placeholder;
   if(typeof settings.cleanupPrompt==='string') pBox.value=settings.cleanupPrompt;
 }
@@ -305,10 +319,11 @@ if(saveAsrBtn) saveAsrBtn.onclick=async()=>{
       asrEngine:$('asr-engine')?.value==='whisper'?'whisper':'parakeet',
       whisperModel:$('whisper-model')?.value||'',
       cleanupModel:$('cleanup-model')?.value||'',
+      reviewModel:$('review-model')?.value||'',
       cleanupPrompt:($('cleanup-prompt')?.value||'').trim(),
     };
     const saved=await bridge({op:'set-settings',...patch});
-    if(out) out.textContent=`Saved: ${saved.asrEngine==='whisper'?'Whisper':'Parakeet v3'} ASR · Cleanup ${saved.cleanupModel||'Off'}. Applies to next recording.`;
+    if(out) out.textContent=`Saved: ${saved.asrEngine==='whisper'?'Whisper':'Parakeet v3'} ASR · Cleanup ${saved.cleanupModel||'Off'} · Notes ${saved.reviewModel||'Default'}. Applies to next recording.`;
   }catch{
     if(out) out.textContent='Could not save transcription settings.';
   }finally{saveAsrBtn.disabled=false;}

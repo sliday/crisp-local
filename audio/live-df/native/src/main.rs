@@ -27,6 +27,20 @@ const FRAME_MS: f64 = 10.0;
 const ALGO_DELAY_SAMPLES: usize = 1440; // 30.0 ms
 const ALGO_DELAY_MS: f64 = 30.0;
 
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+}
+
+#[inline]
+fn promote_dsp_thread_qos() {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        // QOS_CLASS_USER_INTERACTIVE = 0x21 — keeps the live 10 ms DSP loop on M4 Performance cores.
+        let _ = pthread_set_qos_class_self_np(0x21, 0);
+    }
+}
+
 // --- FFI bindings to libdeepfilter.dylib ---
 
 type FnDfCreate = unsafe extern "C" fn(*const c_char, c_float, *const c_char) -> *mut c_void;
@@ -1150,11 +1164,23 @@ fn cmd_live(args: &Args) -> Result<ExitCode, String> {
     let mut total_ms: f64 = 0.0;
     let mut last_status = Instant::now();
     let min_in_pop = ((in_sr as usize) / 200).max(64); // wake every ~5 ms
+    // Active clock-drift caps prevent +100-200 ms latency creep across 60-90 min calls
+    let in_trim_high = ((in_sr as usize) * if is_bt { 90 } else { 45 }) / 1000;
+    let in_trim_target = ((in_sr as usize) * if is_bt { 35 } else { 15 }) / 1000;
+    let out_trim_high = ((out_sr as usize) * if is_bt { 90 } else { 45 }) / 1000;
+
+    promote_dsp_thread_qos();
 
     while !stop.load(Ordering::Relaxed) {
-        let avail = in_cons.occupied_len();
+        let mut avail = in_cons.occupied_len();
+        if avail > in_trim_high {
+            let drop_n = avail - in_trim_target;
+            let _ = in_cons.skip(drop_n);
+            in_overruns.fetch_add(1, Ordering::Relaxed);
+            avail = in_cons.occupied_len();
+        }
         if avail < min_in_pop {
-            thread::sleep(Duration::from_micros(1200));
+            thread::sleep(Duration::from_micros(600));
             continue;
         }
         let n = avail.min(raw_buf.len());
@@ -1171,7 +1197,11 @@ fn cmd_live(args: &Args) -> Result<ExitCode, String> {
             let dt = t0.elapsed().as_secs_f64() * 1000.0;
 
             out_resampler.process(&frame_out, &mut resampled_out);
-            let _ = out_prod.push_slice(&resampled_out);
+            if out_prod.occupied_len() <= out_trim_high {
+                let _ = out_prod.push_slice(&resampled_out);
+            } else {
+                in_overruns.fetch_add(1, Ordering::Relaxed);
+            }
 
             frames_done += 1;
             total_ms += dt;

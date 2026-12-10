@@ -41,12 +41,14 @@ test('settings default safely, merge partial patches atomically with 0600, and r
     asrEngine: 'whisper',
     whisperModel: 'ggml-large-v3-turbo.bin',
     cleanupModel: 'gemma4:e4b-mlx',
+    reviewModel: 'qwen4:35b-a3b-nvfp4',
     cleanupPrompt: 'Preserve GuardDuty and CoreAudio names.',
   });
   assert.equal(s2.autoIngest, true); // preserved across partial patch
   assert.equal(s2.asrEngine, 'whisper');
   assert.equal(s2.whisperModel, 'ggml-large-v3-turbo.bin');
   assert.equal(s2.cleanupModel, 'gemma4:e4b-mlx');
+  assert.equal(s2.reviewModel, 'qwen4:35b-a3b-nvfp4');
   assert.equal(s2.cleanupPrompt, 'Preserve GuardDuty and CoreAudio names.');
   assert.deepEqual(await readSettings(), s2);
 
@@ -58,6 +60,7 @@ test('settings default safely, merge partial patches atomically with 0600, and r
   await assert.rejects(() => writeSettings({ asrEngine: 'cloud-api' }));
   await assert.rejects(() => writeSettings({ whisperModel: '../evil.bin' }));
   await assert.rejects(() => writeSettings({ cleanupModel: 'openai:cloud' }));
+  await assert.rejects(() => writeSettings({ reviewModel: 'openai:cloud' }));
   await assert.rejects(() => writeSettings({ cleanupPrompt: 'x'.repeat(2001) }));
 
   const outside = path.join(tmp, 'outside.json');
