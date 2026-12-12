@@ -235,6 +235,75 @@ class DeepFilter3Stream:
             pass
 
 
+class AdaptiveAGC:
+    """Speech-gated smooth RMS automatic gain control with C1-continuous soft limiter.
+    Lifts quiet microphones/callers (-46 dBFS) to conversational loudness (-22 dBFS)
+    strictly on positive-LSNR speech frames without pumping background noise."""
+
+    def __init__(self, target_rms: float = 0.08, max_gain_db: float = 20.0, min_gain_db: float = -6.0) -> None:
+        self.target_rms = float(target_rms)
+        self.max_gain = 10.0 ** (max_gain_db / 20.0)
+        self.min_gain = 10.0 ** (min_gain_db / 20.0)
+        self.gain = 1.0
+        self._ramp = np.linspace(0.0, 1.0, FRAME_LENGTH, dtype=np.float32)[:, np.newaxis]
+
+    def reset(self) -> None:
+        self.gain = 1.0
+
+    @staticmethod
+    def soft_limit(x: np.ndarray) -> np.ndarray:
+        knee = np.float32(0.80)
+        headroom = np.float32(0.15)
+        ax = np.abs(x)
+        over = ax > knee
+        if not np.any(over):
+            return x
+        out = x.copy()
+        out[over] = np.sign(x[over]) * (knee + headroom * np.tanh((ax[over] - knee) / headroom))
+        return out.astype(np.float32, copy=False)
+
+    def process(self, block: np.ndarray, lsnr_db: float) -> np.ndarray:
+        rms = float(np.sqrt(np.mean(block * block) + 1e-12))
+        prev = self.gain
+        if lsnr_db >= 1.5 and rms >= 0.0015:
+            desired = max(self.min_gain, min(self.max_gain, self.target_rms / rms))
+            coeff = 0.08 if desired < prev else 0.04
+            self.gain = prev + coeff * (desired - prev)
+        elif rms < 0.0005:
+            self.gain = prev + 0.002 * (1.0 - prev)
+        g = prev + (self.gain - prev) * self._ramp[: block.shape[0]]
+        return self.soft_limit((block * g).astype(np.float32, copy=False))
+
+
+class SpectrumMeter:
+    """Fast 16-band log-spaced FFT spectrum meter (80 Hz -> 12 kHz) for live UI visualization."""
+
+    def __init__(self, sr: int = SAMPLE_RATE, n_fft: int = FRAME_LENGTH, n_bands: int = 16) -> None:
+        self.window = np.hanning(n_fft).astype(np.float32)
+        freqs = np.fft.rfftfreq(n_fft, d=1.0 / sr)
+        edges = np.geomspace(80.0, min(12000.0, sr * 0.48), n_bands + 1)
+        self.band_slices: list[tuple[int, int]] = []
+        for i in range(n_bands):
+            lo = int(np.searchsorted(freqs, edges[i], side="left"))
+            hi = int(np.searchsorted(freqs, edges[i + 1], side="right"))
+            if hi <= lo:
+                hi = min(len(freqs), lo + 1)
+            self.band_slices.append((lo, hi))
+
+    def bands(self, block: np.ndarray) -> list[float]:
+        mono = block[:, 0] if block.ndim == 2 else block
+        if mono.size != self.window.size:
+            return [0.0] * len(self.band_slices)
+        mag = np.abs(np.fft.rfft(mono * self.window)) / (self.window.size * 0.25)
+        out: list[float] = []
+        for lo, hi in self.band_slices:
+            val = float(np.mean(mag[lo:hi])) if hi > lo else 0.0
+            db = 20.0 * math.log10(val + 1e-6)
+            norm = max(0.0, min(1.0, (db + 55.0) / 50.0))
+            out.append(round(norm, 3))
+        return out
+
+
 class StreamingResampler:
     """Click-free stateful streaming resampler for mismatched CoreAudio device rates.
 
@@ -532,16 +601,22 @@ def cmd_benchmark(args: argparse.Namespace) -> int:
     enhanced_padded = np.zeros_like(padded)
 
     frame_times_ms = np.empty(total_frames, dtype=np.float64)
+    use_focus = not bool(getattr(args, "no_focus", False))
+    use_agc = bool(args.agc) if getattr(args, "agc", None) is not None else False
+    agc = AdaptiveAGC() if use_agc else None
     with DeepFilter3Stream(
         channels=channels,
         atten_lim_db=args.atten_lim,
         post_filter_beta=args.post_filter_beta,
+        focus=use_focus,
     ) as df:
         for i in range(total_frames):
             start = i * FRAME_LENGTH
             block = padded[start : start + FRAME_LENGTH]
             t0 = time.perf_counter()
-            out_block, _lsnr = df.process_interleaved_frame(block)
+            out_block, lsnr = df.process_interleaved_frame(block)
+            if agc is not None:
+                out_block = agc.process(out_block, lsnr)
             frame_times_ms[i] = (time.perf_counter() - t0) * 1000.0
             enhanced_padded[start : start + FRAME_LENGTH] = out_block
 
@@ -686,10 +761,12 @@ def cmd_live(args: argparse.Namespace) -> int:
     in_sr = _pick_stream_rate(sd, in_idx, in_ch, int(round(in_info["default_samplerate"])), is_input=True)
     out_sr = _pick_stream_rate(sd, out_idx, out_ch, int(round(out_info["default_samplerate"])), is_input=False)
 
-    # Auto-disable near-field voice focus on the Speaker path (BlackHole 16ch input) so
-    # multiple remote callers at different volumes are never ducked against each other.
-    is_speaker_path = "blackhole 16ch" in str(in_info.get("name", "")).lower()
+    # Auto-disable near-field voice focus on the Speaker path (BlackHole 16ch / Crisp Speaker)
+    # so multiple remote callers at different volumes are never ducked against each other.
+    in_name_lower = str(in_info.get("name", "")).lower()
+    is_speaker_path = ("blackhole 16ch" in in_name_lower) or ("crisp speaker" in in_name_lower)
     use_focus = (not is_speaker_path) and (not getattr(args, "no_focus", False))
+    use_agc = True if getattr(args, "agc", None) is None else bool(args.agc)
 
     # Bluetooth HFP inputs (<44.1 kHz) deliver irregular 15-30 ms SCO bursts; use native
     # hardware blocksize (0) and larger jitter-absorbing preroll/FIFO to eliminate dropouts.
@@ -730,12 +807,23 @@ def cmd_live(args: argparse.Namespace) -> int:
         )
 
         stop_event = threading.Event()
+        bypass_flag = [bool(getattr(args, "bypass", False))]
 
         def _handle_signal(_signum: int, _frame: object) -> None:
             stop_event.set()
 
+        def _handle_bypass_on(_signum: int, _frame: object) -> None:
+            bypass_flag[0] = True
+
+        def _handle_bypass_off(_signum: int, _frame: object) -> None:
+            bypass_flag[0] = False
+
         signal.signal(signal.SIGINT, _handle_signal)
         signal.signal(signal.SIGTERM, _handle_signal)
+        if hasattr(signal, "SIGUSR1"):
+            signal.signal(signal.SIGUSR1, _handle_bypass_on)
+        if hasattr(signal, "SIGUSR2"):
+            signal.signal(signal.SIGUSR2, _handle_bypass_off)
 
         def in_cb(indata: np.ndarray, _frames: int, _time_info: object, _status: object) -> None:
             if stop_event.is_set():
@@ -771,6 +859,11 @@ def cmd_live(args: argparse.Namespace) -> int:
         frames_done = 0
         total_compute_ms = 0.0
         last_status = time.monotonic()
+        last_metric = time.monotonic()
+        agc = AdaptiveAGC() if use_agc else None
+        meter = SpectrumMeter(SAMPLE_RATE, FRAME_LENGTH, 16)
+        fade = np.linspace(0.0, 1.0, FRAME_LENGTH, dtype=np.float32)[:, np.newaxis]
+        was_bypass = bypass_flag[0]
         pop_in_frames = max(64, int(round(in_sr * 0.01)))
         pending_48k = np.zeros((0, proc_ch), dtype=np.float32)
 
@@ -810,7 +903,28 @@ def cmd_live(args: argparse.Namespace) -> int:
                     frame_48k = pending_48k[:FRAME_LENGTH]
                     pending_48k = pending_48k[FRAME_LENGTH:]
                     t0 = time.perf_counter()
-                    enh_48k, lsnr = df.process_interleaved_frame(frame_48k)
+                    is_bypass = bypass_flag[0]
+                    if is_bypass:
+                        if not was_bypass:
+                            enh_48k, lsnr = df.process_interleaved_frame(frame_48k)
+                            if agc is not None:
+                                enh_48k = agc.process(enh_48k, lsnr)
+                            enh_48k = (enh_48k * (1.0 - fade) + frame_48k * fade).astype(np.float32)
+                        else:
+                            enh_48k = frame_48k.copy()
+                        lsnr = 0.0
+                    else:
+                        if was_bypass:
+                            for _ in range(3):
+                                df.process_interleaved_frame(z)
+                            if agc is not None:
+                                agc.reset()
+                        enh_48k, lsnr = df.process_interleaved_frame(frame_48k)
+                        if agc is not None:
+                            enh_48k = agc.process(enh_48k, lsnr)
+                        if was_bypass:
+                            enh_48k = (frame_48k * (1.0 - fade) + enh_48k * fade).astype(np.float32)
+                    was_bypass = is_bypass
                     dt_ms = (time.perf_counter() - t0) * 1000.0
                     np.clip(enh_48k, -1.0, 1.0, out=enh_48k)
                     out_chunk = out_resampler.process(enh_48k)
@@ -821,11 +935,26 @@ def cmd_live(args: argparse.Namespace) -> int:
                     total_compute_ms += dt_ms
 
                     now = time.monotonic()
+                    if now - last_metric >= 0.05:
+                        in_rms = float(np.sqrt(np.mean(frame_48k * frame_48k) + 1e-12))
+                        out_rms = float(np.sqrt(np.mean(enh_48k * enh_48k) + 1e-12))
+                        metric = {
+                            "inRms": round(in_rms, 4),
+                            "outRms": round(out_rms, 4),
+                            "lsnr": round(float(lsnr), 1),
+                            "bypass": is_bypass,
+                            "inBands": meter.bands(frame_48k),
+                            "outBands": meter.bands(enh_48k),
+                        }
+                        sys.stderr.write("METRIC " + json.dumps(metric, separators=(",", ":")) + "\n")
+                        sys.stderr.flush()
+                        last_metric = now
                     if now - last_status >= 1.0:
                         avg_ms = total_compute_ms / max(frames_done, 1)
                         sys.stderr.write(
-                            f"\r\033[2KDF3 live | {avg_ms:5.2f} ms/10ms | LSNR {lsnr:+5.1f} dB | "
-                            f"in_over={in_fifo.overruns} out_under={out_fifo.underruns}"
+                            f"DF3 live | {avg_ms:5.2f} ms/10ms | LSNR {lsnr:+5.1f} dB | "
+                            f"bypass={int(is_bypass)} agc={int(use_agc)} | "
+                            f"in_over={in_fifo.overruns} out_under={out_fifo.underruns}\n"
                         )
                         sys.stderr.flush()
                         last_status = now
@@ -858,6 +987,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--atten-lim", type=float, default=100.0, help="Max noise attenuation in dB (default: 100 = full)")
     ap.add_argument("--post-filter-beta", type=float, default=0.02, help="Post-filter strength (0.0 disables, default: 0.02)")
     ap.add_argument("--no-focus", action="store_true", help="Disable near-field voice focus (pure DeepFilterNet3 + residual gate)")
+    ap.add_argument("--agc", dest="agc", action="store_true", default=None, help="Enable adaptive speech-gated automatic gain control")
+    ap.add_argument("--no-agc", dest="agc", action="store_false", help="Disable adaptive speech-gated automatic gain control")
+    ap.add_argument("--bypass", action="store_true", help="Start in clean pass-through bypass mode (toggle live via SIGUSR1/SIGUSR2)")
     return ap
 
 

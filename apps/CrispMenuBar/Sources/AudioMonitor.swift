@@ -1,3 +1,4 @@
+import AppKit
 import CoreAudio
 import Foundation
 
@@ -63,8 +64,10 @@ struct AudioDeviceInfo: Identifiable, Hashable {
     }
 }
 
-struct AudioSnapshot {
+struct AudioSnapshot: Equatable {
     let devices: [AudioDeviceInfo]
+    let hasCrispDriver: Bool
+    let hasCrispDriverOnDisk: Bool
     let hasBlackHole2ch: Bool
     let hasBlackHole2chOnDisk: Bool
     let hasBlackHole16ch: Bool
@@ -74,6 +77,7 @@ struct AudioSnapshot {
     let crispMicInUse: Bool
     let crispSpeakerInUse: Bool
     let activeInputAppNames: [String]
+    let activeOutputAppNames: [String]
     let defaultInputUID: String?
     let defaultOutputUID: String?
 
@@ -82,19 +86,14 @@ struct AudioSnapshot {
 }
 
 final class CoreAudioMonitor {
+    static let crispDriverMicUID = "app.crisp-local.driver.mic"
+    static let crispDriverMicSinkUID = "app.crisp-local.driver.mic-sink"
+    static let crispDriverSpeakerUID = "app.crisp-local.driver.speaker"
+    static let crispDriverSpeakerTapUID = "app.crisp-local.driver.speaker-tap"
     static let blackHole2chUID = "BlackHole2ch_UID"
     static let blackHole16chUID = "BlackHole16ch_UID"
     static let crispMicAliasUID = "app.crisp-local.blackhole2ch.mic"
     static let crispSpeakerAliasUID = "app.crisp-local.blackhole16ch.speaker"
-
-    // Call / browser apps whose active audio input indicates a live call or meeting preview
-    private static let callBundleHints = [
-        "google.chrome", "company.thebrowser", "aside", "safari", "firefox",
-        "brave", "microsoft.edgemac", "zoom.us", "tinyspeck.slackmacgap",
-        "microsoft.teams", "hnc.discord", "apple.facetime", "cisco.webex",
-        "meet", "loom", "riverside", "obsproject", "telegram", "whatsapp",
-        "skype", "pop.app", "tuple"
-    ]
 
     private static func getUInt32(_ id: AudioObjectID, _ sel: AudioObjectPropertySelector, _ scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal, defaultVal: UInt32 = 0) -> UInt32 {
         var addr = AudioObjectPropertyAddress(mSelector: sel, mScope: scope, mElement: kAudioObjectPropertyElementMain)
@@ -155,6 +154,12 @@ final class CoreAudioMonitor {
         getUInt32(id, kAudioDevicePropertyDeviceIsRunningSomewhere) != 0
     }
 
+    static func driverLoaded(_ devices: [AudioDeviceInfo]) -> Bool {
+        let loaded = Set(devices.filter(\.isAlive).map(\.uid))
+        return [crispDriverMicUID, crispDriverMicSinkUID, crispDriverSpeakerUID, crispDriverSpeakerTapUID]
+            .allSatisfy(loaded.contains)
+    }
+
     static func snapshot(excludingPIDs: Set<pid_t>) -> AudioSnapshot {
         let sys = AudioObjectID(kAudioObjectSystemObject)
         let defIn: AudioDeviceID = getUInt32(sys, kAudioHardwarePropertyDefaultInputDevice)
@@ -191,34 +196,38 @@ final class CoreAudioMonitor {
             ))
         }
 
-        // Inspect CoreAudio process list to identify active external call/browser apps
+        let nativeMic = devs.first { $0.uid == crispDriverMicUID }?.id ?? 0
+        let nativeSpeaker = devs.first { $0.uid == crispDriverSpeakerUID }?.id ?? 0
+        let micIDs = [nativeMic, micAliasID, bh2ID].filter { $0 != 0 }
+        let speakerIDs = [nativeSpeaker, spkAliasID, bh16ID].filter { $0 != 0 }
+
+        // A running browser on a different device is not a Crisp call. Match both
+        // direction and device, excluding our own bridge even on the raw cables.
         var activeInputApps: [String] = []
+        var activeOutputApps: [String] = []
         let procIDs = getIDs(sys, kAudioHardwarePropertyProcessObjectList)
-        let myPID = getpid()
-        for pObj in procIDs {
-            let pid: pid_t = getPID(pObj, kAudioProcessPropertyPID)
-            if pid == 0 || pid == myPID || excludingPIDs.contains(pid) { continue }
-            let runIn: UInt32 = getUInt32(pObj, kAudioProcessPropertyIsRunningInput)
-            guard runIn != 0 else { continue }
-            let bundle = getString(pObj, kAudioProcessPropertyBundleID)
-            let lower = bundle.lowercased()
-            if callBundleHints.contains(where: { lower.contains($0) }) {
-                let short = bundle.split(separator: ".").last.map(String.init) ?? bundle
-                if !activeInputApps.contains(short) { activeInputApps.append(short) }
+        for obj in procIDs {
+            let pid = getPID(obj, kAudioProcessPropertyPID)
+            guard pid > 0, pid != getpid(), !excludingPIDs.contains(pid) else { continue }
+            func uses(_ input: Bool, devices: [AudioDeviceID]) -> Bool {
+                let running = input ? kAudioProcessPropertyIsRunningInput : kAudioProcessPropertyIsRunningOutput
+                guard getUInt32(obj, running) != 0 else { return false }
+                let scope = input ? kAudioObjectPropertyScopeInput : kAudioObjectPropertyScopeOutput
+                return getIDs(obj, kAudioProcessPropertyDevices, scope)
+                    .contains(where: devices.contains)
             }
+            let mic = uses(true, devices: micIDs)
+            let speaker = uses(false, devices: speakerIDs)
+            guard mic || speaker else { continue }
+            let bundle = getString(obj, kAudioProcessPropertyBundleID)
+            let name = bundle.lowercased().contains("google.chrome") ? "Google Chrome" :
+                NSRunningApplication(processIdentifier: pid)?.localizedName ??
+                bundle.split(separator: ".").last.map(String.init) ?? "Call app"
+            if mic && !activeInputApps.contains(name) { activeInputApps.append(name) }
+            if speaker && !activeOutputApps.contains(name) { activeOutputApps.append(name) }
         }
-
-        // Detect live usage of Crisp Microphone / Crisp Speaker:
-        // - The aggregate alias itself (app.crisp-local.blackhole2ch.mic) is ONLY opened by external apps
-        //   (our helper writes to BlackHole2ch_UID directly, never to the alias!).
-        // - Additionally, when standby (no helper PIDs), BlackHole2ch_UID running also triggers immediately.
-        let aliasMicRunning = micAliasID != 0 && isDeviceRunningSomewhere(micAliasID)
-        let bh2RunningWhenIdle = excludingPIDs.isEmpty && bh2ID != 0 && isDeviceRunningSomewhere(bh2ID)
-        let crispMicInUse = aliasMicRunning || bh2RunningWhenIdle || (!activeInputApps.isEmpty && hasMicAlias)
-
-        let aliasSpkRunning = spkAliasID != 0 && isDeviceRunningSomewhere(spkAliasID)
-        let bh16RunningWhenIdle = excludingPIDs.isEmpty && bh16ID != 0 && isDeviceRunningSomewhere(bh16ID)
-        let crispSpeakerInUse = aliasSpkRunning || bh16RunningWhenIdle
+        let crispMicInUse = !activeInputApps.isEmpty || [nativeMic, micAliasID].contains { $0 != 0 && isDeviceRunningSomewhere($0) }
+        let crispSpeakerInUse = !activeOutputApps.isEmpty || [nativeSpeaker, spkAliasID].contains { $0 != 0 && isDeviceRunningSomewhere($0) }
 
         let fm = FileManager.default
         let hasBH2Disk = fm.fileExists(atPath: "/Library/Audio/Plug-Ins/HAL/BlackHole2ch.driver")
@@ -226,6 +235,8 @@ final class CoreAudioMonitor {
 
         return AudioSnapshot(
             devices: devs,
+            hasCrispDriver: driverLoaded(devs),
+            hasCrispDriverOnDisk: fm.fileExists(atPath: "/Library/Audio/Plug-Ins/HAL/CrispVirtualAudio.driver"),
             hasBlackHole2ch: hasBH2,
             hasBlackHole2chOnDisk: hasBH2Disk,
             hasBlackHole16ch: hasBH16,
@@ -235,6 +246,7 @@ final class CoreAudioMonitor {
             crispMicInUse: crispMicInUse,
             crispSpeakerInUse: crispSpeakerInUse,
             activeInputAppNames: activeInputApps,
+            activeOutputAppNames: activeOutputApps,
             defaultInputUID: defInUID,
             defaultOutputUID: defOutUID
         )

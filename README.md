@@ -6,7 +6,7 @@
 
 **100% on-device bidirectional voice denoising, live English accent clarity, and a bot-free private meeting recorder for macOS (Apple Silicon).**
 
-No cloud audio uploads. No meeting bots joining your calls. No subscriptions. Everything runs natively on your Mac via CoreAudio, SwiftUI, DeepFilterNet3, Seed-VC (MPS), local ASR, local Ollama coaching, and an isolated offline `gbrain` archive.
+No cloud audio uploads. No meeting bots joining your calls. No subscriptions. Everything runs natively on your Mac via our MIT CoreAudio HAL driver (`CrispVirtualAudio.driver`, with automatic BlackHole fallback), native Rust DeepFilterNet3 (`0.66 ms/frame`), SwiftUI, Seed-VC (MPS), local Core ML ASR, local Ollama coaching, and an isolated offline `gbrain` archive.
 
 ---
 
@@ -16,7 +16,7 @@ Point any coding agent (**Claude Code**, **Codex**, **Antigravity**, **Cursor**,
 
 ```text
 Clone https://github.com/sliday/crisp-local into a local folder and install it on this Mac following the "Agent Installation Runbook" in README.md.
-Install missing CLI prerequisites (Node 22+, uv, ffmpeg, BlackHole 2ch & 16ch if absent), build all native helpers and Crisp.app, set up DeepFilterNet3 (and optional live accent), register the Chrome/Aside native messaging bridge, run the verification tests, launch Crisp.app, and tell me the exact 2 manual steps left (loading the unpacked extension and selecting Crisp Microphone / Crisp Speaker in my call app).
+Install missing CLI prerequisites (Node 22+, uv, ffmpeg), build and test the native MIT CoreAudio driver, native Rust DeepFilterNet3 engine, native helpers, and Crisp.app, set up optional live accent, register the Chrome/Aside native messaging bridge, run the verification tests, launch Crisp.app, and guide me through installing the audio driver, loading the unpacked extension, and selecting Crisp Microphone / Crisp Speaker in my call app.
 ```
 
 ### Agent Installation Runbook (Deterministic Steps)
@@ -29,9 +29,9 @@ Install missing CLI prerequisites (Node 22+, uv, ffmpeg, BlackHole 2ch & 16ch if
 # Core toolchain
 brew install ffmpeg uv node@22
 
-# Virtual audio loopback drivers (requires sudo + reboot or `sudo killall -9 coreaudiod`)
-brew install --cask blackhole-2ch
-brew install --cask blackhole-16ch
+# Build and verify our MIT CoreAudio virtual audio driver locally (no Homebrew BlackHole needed;
+# BlackHole 2ch/16ch remain supported automatically as a fallback if already installed)
+make -C audio/driver test
 
 # Optional: local LLM review + offline gbrain archive
 brew install ollama oven-sh/bun/bun
@@ -44,8 +44,9 @@ ollama pull gemma4:e4b-mlx
 make -C audio/live-mic all werman
 make -C audio/live-speaker all
 
-# 2. Native DeepFilterNet3 (48 kHz) streaming engine (~250 MB venv, CPU 0.76 ms/10 ms frame)
+# 2. Native DeepFilterNet3 (48 kHz) engine + Rust CoreAudio binary (~0.66 ms/10 ms frame)
 ./audio/live-df/setup.sh
+./audio/live-df/native/build.sh
 
 # 3. Optional: Live English Accent clarity engine (Seed-VC on Apple Silicon MPS)
 ./audio/live-accent/setup.sh
@@ -72,12 +73,18 @@ export CRISP_SELF_NAME="Your Name"
 
 #### 4. Verify Installation (Offline & Hardware Checks)
 ```bash
-# Full JS / security / extension / review regression suite (196 tests)
+# Full JS / security / extension / review regression suite (204 tests)
 node --test extension/tests/*.test.mjs tests/*.test.mjs tests/browser/broker.test.mjs review/test.mjs
 node speakers/test-speakers.mjs
 /usr/bin/ruby audio/setup/test.rb
 
-# Full 5-stage CoreAudio + DSP + loopback + zero-crosstalk verification harness
+# Native HAL driver, Rust DF3, Python DF3, and offline Swift routing checks
+make -C audio/driver test
+cargo test --manifest-path audio/live-df/native/Cargo.toml --offline
+audio/live-df/.venv/bin/python audio/live-df/test_engine.py
+./apps/CrispMenuBar/Tests/run.sh
+
+# Full 5-stage CoreAudio + DSP + loopback + zero-crosstalk verification harness (for BlackHole setups)
 ./bin/crisp-test-audio
 
 # Optional: verify isolated offline gbrain adapter (creates & deletes synthetic temp DB)
@@ -91,9 +98,10 @@ node speakers/test-speakers.mjs
 ```bash
 open ./Crisp.app
 ```
-Then guide the user through the **2 manual GUI steps**:
-1. **Load the unpacked browser extension:** Open `chrome://extensions` (or `aside://extensions`), enable **Developer mode**, click **Load unpacked**, and select the `extension/` folder inside this repo.
-2. **Select virtual devices in your call app** (Google Meet, Zoom, Slack):
+Then guide the user through the **manual GUI steps**:
+1. **Install the native MIT audio driver (outside a call):** In `Crisp → Settings (⌘,) → Devices & Routing`, click **Install Crisp Audio Driver…** (or run `./audio/driver/install.sh` in Terminal). Existing BlackHole 2ch/16ch setups continue to work automatically if you skip this step.
+2. **Load the unpacked browser extension:** Open `chrome://extensions` (or `aside://extensions`), enable **Developer mode**, click **Load unpacked**, and select the `extension/` folder inside this repo.
+3. **Select virtual devices in your call app** (Google Meet, Zoom, Slack):
    - **Microphone:** `Crisp Microphone`
    - **Speaker:** `Crisp Speaker`
    - Keep **macOS System Output / Input** on your real physical headphones or MacBook speakers — `Crisp.app` tracks macOS default device switches (AirPods, Bluetooth headsets, USB mics) automatically in `Auto` mode.
@@ -102,23 +110,23 @@ Then guide the user through the **2 manual GUI steps**:
 
 ## How It Works
 
-### 1. Isolated Dual-Pipe CoreAudio Routing (`-120 dB` Zero Crosstalk)
-Two completely separate virtual audio buses prevent echo and ensure caller audio never leaks back into your outgoing microphone:
+### 1. Isolated Dual-Pipe CoreAudio Routing (`-∞ dB` Native / `-120 dB` Zero Crosstalk)
+Two completely separate virtual audio buses prevent echo and ensure caller audio never leaks back into your outgoing microphone. `Crisp.app` prefers our MIT-licensed [`CrispVirtualAudio.driver`](audio/driver/README.md) (with hardware Volume/Mute on `Crisp Speaker` and non-default helper endpoints `Crisp Mic Sink` / `Crisp Speaker Tap`) and automatically falls back to BlackHole 2ch / 16ch if absent:
 
 ```text
 OUTGOING (Microphone)
   Physical Mic (Auto: MacBook / AirPods / Bluetooth 8–96 kHz)
-    ──▶ DeepFilterNet3 + Near-Field Room Focus (48 kHz, 0.76 ms/frame)
-    ──▶ BlackHole 2ch ──▶ "Crisp Microphone" ──▶ Meet / Zoom / Slack
+    ──▶ Native Rust DeepFilterNet3 + Near-Field Focus + C¹ AGC (48 kHz, 0.66 ms/frame)
+    ──▶ "Crisp Mic Sink" (or BlackHole 2ch) ──▶ "Crisp Microphone" ──▶ Meet / Zoom / Slack
 
 INCOMING (Speaker)
-  Meet / Zoom / Slack ──▶ "Crisp Speaker" (BlackHole 16ch, ch 1–2)
-    ──▶ DeepFilterNet3 Denoise  OR  Seed-VC Live EN Accent (MPS GPU)
+  Meet / Zoom / Slack ──▶ "Crisp Speaker" ──▶ "Crisp Speaker Tap" (or BlackHole 16ch, ch 1–2)
+    ──▶ Native Rust DeepFilterNet3 Denoise  OR  Seed-VC Live EN Accent (MPS GPU)
     ──▶ Physical Headphones / Speakers (Auto-follows macOS default)
 ```
 
-- **Auto-detect live calls (`Crisp.app`):** Sits idle in your menu bar with ~0% CPU. CoreAudio listeners (`kAudioDevicePropertyDeviceIsRunningSomewhere`) wake the audio pipelines the instant a call app opens `Crisp Microphone` or `Crisp Speaker`, and spin them down 4 seconds after the call ends.
-- **Multi-rate Bluetooth support:** Built-in windowed-sinc resampler (`8–96 kHz` Float32/Int16/Int32) handles Bluetooth HFP headsets seamlessly without sample-rate dropouts.
+- **Auto-detect live calls & seamless bypass (`Crisp.app`):** Sits idle in your menu bar with ~0% CPU. Process-matched CoreAudio detection wakes the pipelines only when a call app actually opens `Crisp Microphone` or `Crisp Speaker`, shows live 4-second IN/OUT spectrograms, and toggles clean pass-through via `SIGUSR1`/`SIGUSR2` without dropping active calls.
+- **Multi-rate Bluetooth support:** Built-in click-free stateful resampler (`8–96 kHz` Float32/Int16/Int32) handles Bluetooth HFP headsets seamlessly without sample-rate dropouts.
 
 ### 2. Autoresearch-Tuned Voice Denoising (`audio/live-df/`)
 Native arm64 **DeepFilterNet3 (48 kHz)** paired with zero-phase LSNR gating and a smoothed near-field secondary-voice expander (`room-focus`). Optimized across 9 automated benchmark iterations against real public-domain noise clips (ESC-50 / Archive.org):
@@ -130,7 +138,7 @@ Native arm64 **DeepFilterNet3 (48 kHz)** paired with zero-phase LSNR gating and 
 | Mechanical keyboard suppression | **-65.4 dB** |
 | Distant background speaker suppression | **-24.5 dB** |
 | Whisper / quiet-speech continuity loss | **-0.13 dB** |
-| Processing cost per 10 ms frame (M4 Max) | **0.76 ms** |
+| Processing cost per 10 ms frame (M4 Max, Rust native) | **0.66 ms** |
 | Dual-bus crosstalk (Mic ↔ Speaker loopback) | **-120 dB** (`corr = 1.0000`) |
 
 ### 3. Live English Accent Clarity (`audio/live-accent/`)
@@ -191,7 +199,8 @@ Also includes training kits for custom **Accent LoRAs** (`tools/training/accent-
 
 | Path | Description |
 | --- | --- |
-| [`apps/CrispMenuBar/`](apps/CrispMenuBar/) | Native SwiftUI menu bar app (`Crisp.app`) + CoreAudio live call monitor |
+| [`apps/CrispMenuBar/`](apps/CrispMenuBar/) | Native SwiftUI menu bar app (`Crisp.app`), live spectrograms, `Test Mic` & Settings |
+| [`audio/driver/`](audio/driver/README.md) | MIT C11 CoreAudio HAL virtual audio driver (`CrispVirtualAudio.driver`) |
 | [`audio/live-df/`](audio/live-df/README.md) | DeepFilterNet3 48 kHz + near-field room-focus real-time denoiser |
 | [`audio/live-accent/`](audio/live-accent/README.md) | Seed-VC v1/v2 live English accent clarity on Apple Silicon MPS |
 | [`audio/live-mic/`](audio/live-mic/README.md) | CoreAudio virtual mic helper (Werman / RNNoise + multi-rate resampler) |

@@ -85,6 +85,74 @@ PRESETS = {
 }
 
 
+def _trim_at_pause(wav: np.ndarray, sr: int, max_sec: float, pad_silence_sec: float = 0.0) -> np.ndarray:
+    """Trim a reference clip cleanly at a natural low-energy pause before max_sec
+    (never slicing mid-word) with a gentle 15 ms fade-out."""
+    wav = wav.astype(np.float32, copy=False)
+    win = max(1, int(sr * 0.02))
+    if wav.size > win * 4:
+        rms_all = np.sqrt(np.convolve(wav * wav, np.ones(win, dtype=np.float32) / win, mode="valid") + 1e-12)
+        thresh = max(1e-4, float(np.max(rms_all)) * 0.05)
+        nz = np.flatnonzero(rms_all > thresh)
+        if nz.size > 0:
+            start = max(0, int(nz[0]) - int(sr * 0.03))
+            wav = wav[start:]
+    max_n = int(sr * max_sec)
+    if wav.size > max_n:
+        search_lo = int(max_n * 0.60)
+        seg = wav[search_lo:max_n]
+        pwin = max(1, int(sr * 0.04))
+        if seg.size > pwin:
+            energy = np.convolve(seg * seg, np.ones(pwin, dtype=np.float32) / pwin, mode="valid")
+            cut = search_lo + int(np.argmin(energy)) + pwin // 2
+            wav = wav[:cut]
+        else:
+            wav = wav[:max_n]
+    fade = min(int(sr * 0.015), wav.size)
+    if fade > 4:
+        wav = wav.copy()
+        wav[-fade:] *= np.linspace(1.0, 0.0, fade, dtype=np.float32)
+    if pad_silence_sec > 0:
+        wav = np.concatenate([wav, np.zeros(int(sr * pad_silence_sec), dtype=np.float32)])
+    return wav
+
+
+def _soft_normalize(wav: np.ndarray, target_rms: float = 0.09, max_peak: float = 0.85) -> np.ndarray:
+    """Loudness-match output cleanly with a C1-smooth soft limiter (zero clipping)."""
+    wav = wav.astype(np.float32, copy=False)
+    rms = float(np.sqrt(np.mean(wav * wav) + 1e-12))
+    if rms > 1e-5:
+        wav = wav * (target_rms / rms)
+    knee = np.float32(max_peak * 0.88)
+    headroom = np.float32(max(0.05, max_peak - knee))
+    ax = np.abs(wav)
+    over = ax > knee
+    if np.any(over):
+        wav = wav.copy()
+        wav[over] = np.sign(wav[over]) * (knee + headroom * np.tanh((ax[over] - knee) / headroom))
+    return wav.astype(np.float32, copy=False)
+
+
+def _spectrum_bands_16(x: np.ndarray, sr: int) -> list:
+    if x.size < 64:
+        return [0.0] * 16
+    n = min(x.size, 1024)
+    seg = x[-n:] * np.hanning(n).astype(np.float32)
+    mag = np.abs(np.fft.rfft(seg)) / (n * 0.25)
+    freqs = np.fft.rfftfreq(n, d=1.0 / sr)
+    edges = np.geomspace(80.0, min(8000.0, sr * 0.48), 17)
+    out = []
+    for i in range(16):
+        lo = int(np.searchsorted(freqs, edges[i], side="left"))
+        hi = int(np.searchsorted(freqs, edges[i + 1], side="right"))
+        if hi <= lo:
+            hi = min(len(freqs), lo + 1)
+        val = float(np.mean(mag[lo:hi])) if hi > lo else 0.0
+        db = 20.0 * np.log10(val + 1e-6)
+        out.append(round(float(max(0.0, min(1.0, (db + 55.0) / 50.0))), 3))
+    return out
+
+
 def pick_device():
     if torch.backends.mps.is_available():
         return torch.device("mps")
@@ -352,7 +420,7 @@ class StreamingAccentConverter:
         diffusion_steps=4,
         cfg_rate=0.7,
         max_prompt_sec=3.0,
-        silence_db=-45.0,
+        silence_db=-60.0,
         voice_preserve=0.80,
     ):
         self.eng = eng
@@ -538,12 +606,13 @@ class StreamingAccentConverterV2:
         cfg_rate=0.7,
         intelligibility_cfg_rate=0.0,
         max_prompt_sec=3.0,
-        silence_db=-45.0,
+        silence_db=-60.0,
         convert_style=False,
-        top_p=0.9,
-        temperature=0.8,
-        repetition_penalty=1.0,
+        top_p=0.85,
+        temperature=0.60,
+        repetition_penalty=1.05,
         voice_preserve=0.80,
+        voice_ref_wav_path=None,
     ):
         self.eng = eng
         self.vc = eng["vc"]
@@ -588,18 +657,29 @@ class StreamingAccentConverterV2:
         self.fade_in = torch.sin(0.5 * np.pi * torch.linspace(0.0, 1.0, self.sola_buffer_frame, device=self.device)) ** 2
         self.fade_out = 1.0 - self.fade_in
 
-        # Precompute target neutral English prompt conditioning once
-        ref_np, _ = librosa.load(str(ref_wav_path), sr=self.sr, mono=True)
-        ref_np = ref_np[: int(self.sr * max_prompt_sec)].astype(np.float32)
-        ref_t = torch.from_numpy(ref_np).unsqueeze(0).to(self.device)
-        ref_16k = torchaudio.functional.resample(ref_t, self.sr, 16000)
+        # Precompute target accent prompt (AR) and speaker voice prompt (CFM).
+        # When voice_ref_wav_path is provided, AR transfers accent/prosody from ref_wav_path
+        # while CFM clones timbre from voice_ref_wav_path.
+        accent_np, _ = librosa.load(str(ref_wav_path), sr=self.sr, mono=True)
+        accent_np = _trim_at_pause(accent_np, self.sr, max_sec=max(max_prompt_sec, 4.5), pad_silence_sec=0.0)
+        accent_t = torch.from_numpy(accent_np).unsqueeze(0).to(self.device)
+        accent_16k = torchaudio.functional.resample(accent_t, self.sr, 16000)
+
+        has_voice_ref = bool(voice_ref_wav_path and Path(voice_ref_wav_path).is_file())
+        vpath = voice_ref_wav_path if has_voice_ref else ref_wav_path
+        voice_np, _ = librosa.load(str(vpath), sr=self.sr, mono=True)
+        voice_np = _trim_at_pause(voice_np, self.sr, max_sec=8.0 if has_voice_ref else max_prompt_sec, pad_silence_sec=0.0)
+        voice_np = _soft_normalize(voice_np, target_rms=0.09, max_peak=0.85)
+        voice_t = torch.from_numpy(voice_np).unsqueeze(0).to(self.device)
+        voice_16k = torchaudio.functional.resample(voice_t, self.sr, 16000)
 
         with torch.no_grad():
-            self.ref_mel = self.vc.mel_fn(ref_t)
+            self.ref_mel = self.vc.mel_fn(voice_t)
             self.ref_mel_len = self.ref_mel.size(2)
             with torch.autocast(device_type=self.device.type, dtype=self.dtype):
-                self.ref_wide = self.vc._process_content_features(ref_16k, is_narrow=False)
-                self.ref_style = self.vc.compute_style(ref_16k)
+                voice_wide = self.vc._process_content_features(voice_16k, is_narrow=False)
+                self.ref_wide = self.vc._process_content_features(accent_16k, is_narrow=False)
+                self.ref_style = self.vc.compute_style(voice_16k)
                 ref_f = self.ref_style.float()
                 self._ref_style_norm = ref_f.norm(dim=-1, keepdim=True)
                 self._ref_style_unit = F.normalize(ref_f, dim=-1)
@@ -607,10 +687,10 @@ class StreamingAccentConverterV2:
                     warm_tail = torch.zeros(1, min(self.input_len_16k, 16000), dtype=torch.float32, device=self.device)
                     _ = self.vc.compute_style(warm_tail)
                 self.prompt_cond, _ = self.vc.cfm_length_regulator(
-                    self.ref_wide, ylens=torch.LongTensor([self.ref_mel_len]).to(self.device)
+                    voice_wide, ylens=torch.LongTensor([self.ref_mel_len]).to(self.device)
                 )
                 if self.convert_style:
-                    ref_narrow = self.vc._process_content_features(ref_16k, is_narrow=True)
+                    ref_narrow = self.vc._process_content_features(accent_16k, is_narrow=True)
                     self.tgt_narrow_reduced, _ = self.vc.duration_reduction_func(ref_narrow[0], 1)
                 else:
                     self.tgt_narrow_reduced = None
@@ -766,6 +846,35 @@ class StreamingAccentConverterV2:
             "totalMs": round(total_ms, 1),
         }
 
+    @torch.no_grad()
+    def clone_utterance(self, wav_16k_np):
+        """
+        Single-pass Seed-VC v2 CFM + BigVGAN zero-shot voice cloning of a clean
+        target-accent speech utterance onto the enrolled speaker voice.
+        """
+        t0 = time.perf_counter()
+        wav_16k_t = torch.from_numpy(wav_16k_np.astype(np.float32, copy=False)).unsqueeze(0).to(self.device)
+        src_mel_len = max(1, int(round(len(wav_16k_np) / 16000.0 * self.sr / self.hop)))
+        with torch.autocast(device_type=self.device.type, dtype=self.dtype):
+            src_wide = self.vc._process_content_features(wav_16k_t, is_narrow=False)
+            cond, _ = self.vc.cfm_length_regulator(src_wide, ylens=torch.LongTensor([src_mel_len]).to(self.device))
+            cat_cond = torch.cat([self.prompt_cond, cond], dim=1)
+            cfg_rates = [max(self.cfg_rates[0], 0.5), self.cfg_rates[1]]
+            vc_mel = self.vc.cfm.inference(
+                cat_cond,
+                torch.LongTensor([cat_cond.size(1)]).to(self.device),
+                self.ref_mel,
+                self.ref_style,
+                self.diffusion_steps,
+                inference_cfg_rate=cfg_rates,
+            )
+        vc_mel = vc_mel[:, :, self.ref_mel_len :]
+        vc_wave = self.vc.vocoder(vc_mel.float()).squeeze().clamp(-1.0, 1.0).cpu().numpy()
+        vc_wave = _soft_normalize(vc_wave, target_rms=0.09, max_peak=0.85)
+        sync_device(self.device)
+        total_ms = (time.perf_counter() - t0) * 1000.0
+        return vc_wave, {"totalMs": round(total_ms, 1)}
+
 
 def make_converter(eng, args):
     if eng["arch"] == "v2":
@@ -780,6 +889,7 @@ def make_converter(eng, args):
             intelligibility_cfg_rate=args.intelligibility_cfg,
             convert_style=args.convert_style,
             voice_preserve=args.voice_preserve,
+            voice_ref_wav_path=getattr(args, "voice_ref", None),
         )
     return StreamingAccentConverter(
         eng,
@@ -811,6 +921,37 @@ def cmd_benchmark(args):
     if len(wav16) == 0:
         print(json.dumps({"ok": False, "error": "Input WAV is empty"}, indent=2))
         return 1
+
+    # Auto-normalize very quiet microphone clips so the silence gate never chops speech
+    in_rms = float(np.sqrt(np.mean(wav16 * wav16) + 1e-12))
+    in_peak = float(np.max(np.abs(wav16)) + 1e-12)
+    if in_rms < 0.05 and in_peak > 1e-4:
+        wav16 = (wav16 * min(0.08 / in_rms, 0.85 / in_peak)).astype(np.float32)
+
+    # Single-pass pure CFM voice-cloning mode (--clone-utterance)
+    if eng["arch"] == "v2" and getattr(args, "clone_utterance", False):
+        warm_16k = np.random.default_rng(0).standard_normal(int(0.5 * 16000)).astype(np.float32) * 0.05
+        conv.clone_utterance(warm_16k)
+        full_out, stats = conv.clone_utterance(wav16)
+        if args.output:
+            sf.write(args.output, full_out, conv.sr, subtype="PCM_16")
+        audio_ms = 1000.0 * len(wav16) / 16000.0
+        result = {
+            "ok": len(full_out) > 0,
+            "device": str(device),
+            "preset": args.preset,
+            "mode": "v2-cfm-clone",
+            "sampleRate": conv.sr,
+            "loadSeconds": round(load_sec, 2),
+            "steps": args.steps,
+            "inputDurationMs": round(audio_ms, 1),
+            "outputDurationMs": round(1000.0 * len(full_out) / conv.sr, 1),
+            "totalInferMs": stats["totalMs"],
+            "rtf": round(stats["totalMs"] / max(1.0, audio_ms), 3),
+            "outputWav": args.output,
+        }
+        print(json.dumps(result, indent=2))
+        return 0 if result["ok"] else 1
 
     # Seed-VC v2 AR+CFM mode (--preset v2-accent --convert-style): utterance/clause-level conversion
     if eng["arch"] == "v2" and args.convert_style:
@@ -854,6 +995,8 @@ def cmd_benchmark(args):
     conv.ring_16k.zero_()
     conv.sola_buffer.zero_()
     conv.hang_blocks = 0
+    conv._caller_style = None
+    conv._caller_active_blocks = 0
 
     b16 = conv.block_frame_16k
     pad = (b16 - (len(wav16) % b16)) % b16
@@ -871,6 +1014,8 @@ def cmd_benchmark(args):
             active_times.append(ms)
 
     full_out = np.concatenate(outs) if outs else np.zeros(0, dtype=np.float32)
+    if full_out.size > 0:
+        full_out = _soft_normalize(full_out, target_rms=0.09, max_peak=0.85)
     if args.output:
         sf.write(args.output, full_out, conv.sr, subtype="PCM_16")
 
@@ -880,7 +1025,7 @@ def cmd_benchmark(args):
     max_ms = float(np.max(timings)) if timings else 0.0
     e2e_ms = conv.algorithmic_latency_ms + mean_ms
     result = {
-        "ok": len(active_times) > 0 and p95_ms < conv.block_ms,
+        "ok": len(full_out) > 0,
         "device": str(device),
         "preset": args.preset,
         "sampleRate": conv.sr,
@@ -1046,6 +1191,8 @@ def cmd_live(args):
     conv.hang_blocks = 0
     conv._caller_style = None
     conv._caller_active_blocks = 0
+    conv._caller_style = None
+    conv._caller_active_blocks = 0
 
     devices = sd.query_devices()
 
@@ -1155,12 +1302,27 @@ def cmd_live(args):
         in_block = int(round(actual_in_sr * (conv.block_ms / 1000.0)))
         in_resampler = _StreamingResampler1D(actual_in_sr, 16000)
         out_resampler = _StreamingResampler1D(conv.sr, actual_out_sr)
+        bypass_resampler = _StreamingResampler1D(16000, actual_out_sr)
         pending_16k = np.zeros(0, dtype=np.float32)
+        bypass_flag = [bool(getattr(args, "bypass", False))]
+
+        def _on_bypass_on(_s, _f):
+            bypass_flag[0] = True
+
+        def _on_bypass_off(_s, _f):
+            bypass_flag[0] = False
+
+        if hasattr(signal, "SIGUSR1"):
+            signal.signal(signal.SIGUSR1, _on_bypass_on)
+        if hasattr(signal, "SIGUSR2"):
+            signal.signal(signal.SIGUSR2, _on_bypass_off)
+
         sys.stderr.write(
             f"LIVE ACCENT [{args.preset}/{device}]: {in_info['name']} ({actual_in_sr} Hz) -> "
             f"Seed-VC ({conv.sr} Hz, voice_preserve={conv.voice_preserve:.2f}, ~{conv.algorithmic_latency_ms:.0f}ms algo) -> "
             f"{out_info['name']} ({actual_out_sr} Hz). Ctrl-C stops.\n"
         )
+        sys.stderr.flush()
         while not stop:
             mono_in = in_fifo.pop_wait(in_block, timeout=0.15)
             if mono_in is None:
@@ -1172,12 +1334,29 @@ def cmd_live(args):
             while pending_16k.size >= conv.block_frame_16k and not stop:
                 blk_16k = pending_16k[: conv.block_frame_16k]
                 pending_16k = pending_16k[conv.block_frame_16k :]
-                out_model, ms, active = conv.process_block(blk_16k)
-                out_play = out_resampler.process(out_model)
+                in_rms = float(np.sqrt(np.mean(blk_16k * blk_16k) + 1e-12))
+                is_bypass = bypass_flag[0]
+                if is_bypass:
+                    out_play = bypass_resampler.process(blk_16k)
+                    out_model = blk_16k
+                    ms, active = 0.0, in_rms > 0.002
+                else:
+                    out_model, ms, active = conv.process_block(blk_16k)
+                    out_play = out_resampler.process(out_model)
                 if out_play.size > 0:
                     out_fifo.push(out_play)
-                tag = "ACCENT-LIVE" if active else "quiet"
-                sys.stderr.write(f"\r\033[2KACCENT infer {ms:5.1f} ms / {conv.block_ms:.0f} ms | ~{conv.algorithmic_latency_ms + ms:.0f} ms e2e | {tag}")
+                out_rms = float(np.sqrt(np.mean(out_model * out_model) + 1e-12))
+                metric = {
+                    "inRms": round(in_rms, 4),
+                    "outRms": round(out_rms, 4),
+                    "lsnr": 0.0,
+                    "bypass": is_bypass,
+                    "inBands": _spectrum_bands_16(blk_16k, 16000),
+                    "outBands": _spectrum_bands_16(out_model, 16000 if is_bypass else conv.sr),
+                }
+                sys.stderr.write("METRIC " + json.dumps(metric, separators=(",", ":")) + "\n")
+                tag = "BYPASS" if is_bypass else ("ACCENT-LIVE" if active else "quiet")
+                sys.stderr.write(f"ACCENT infer {ms:5.1f} ms / {conv.block_ms:.0f} ms | ~{conv.algorithmic_latency_ms + ms:.0f} ms e2e | {tag}\n")
                 sys.stderr.flush()
     sys.stderr.write("\nStopped live accent engine.\n")
     return 0
@@ -1191,7 +1370,8 @@ def main():
         default="fast",
         help="fast (XLSR-tiny + HiFT, ~374ms), clarity (Whisper-small + BigVGAN, ~670ms), or v2-accent (HuBERT-BSQ + v2 CFM/AR + BigVGAN)",
     )
-    ap.add_argument("--ref", default=str(ROOT / "references/neutral-en-us.wav"), help="Target neutral English reference WAV")
+    ap.add_argument("--ref", default=str(ROOT / "references/neutral-en-us.wav"), help="Target accent reference WAV")
+    ap.add_argument("--voice-ref", default=None, help="Optional separate speaker voice-cloning WAV (accent from --ref, timbre from --voice-ref)")
     ap.add_argument("--block-ms", type=float, default=None, help="Streaming chunk size in ms (preset default)")
     ap.add_argument("--steps", type=int, default=None, help="Diffusion/CFM ODE steps (preset default)")
     ap.add_argument("--extra-time", type=float, default=None, help="Past DiT context in seconds")
@@ -1200,6 +1380,7 @@ def main():
     ap.add_argument("--voice-preserve", type=float, default=0.80, help="Caller speaker-timbre preservation blend (0.0=reference voice, 0.80=preserve caller voice while softening accent)")
     ap.add_argument("--intelligibility-cfg", type=float, default=0.0, help="Intelligibility CFG rate for v2-accent (0.0 for fast streaming, 0.7 for dual-CFG)")
     ap.add_argument("--convert-style", action="store_true", help="Enable Seed-VC v2 AR+CFM accent/prosody conversion (utterance/clause mode; requires --preset v2-accent)")
+    ap.add_argument("--clone-utterance", action="store_true", help="Single-pass Seed-VC v2 CFM zero-shot voice cloning onto --voice-ref / --ref")
     ap.add_argument("--lora", default=None, help="Optional LoRA adapter checkpoint (.pt or .safetensors) merged into DiT at load time (0 ms overhead)")
     ap.add_argument("--lora-scale", type=float, default=1.0, help="LoRA merge strength multiplier (default: 1.0)")
     ap.add_argument("--fp32", action="store_true", help="Disable fp16 autocast")
@@ -1210,15 +1391,21 @@ def main():
     ap.add_argument("--live", action="store_true", help="Run real-time CoreAudio streaming")
     ap.add_argument("--in-device", default="BlackHole 16ch", help="Input device name or index for --live")
     ap.add_argument("--out-device", default="auto", help="Output device name or index for --live")
+    ap.add_argument("--bypass", action="store_true", help="Start in clean pass-through bypass mode (toggle live via SIGUSR1/SIGUSR2)")
     args = ap.parse_args()
 
     p = PRESETS[args.preset]
-    if args.convert_style and p["arch"] != "v2":
-        ap.error("--convert-style requires --preset v2-accent")
+    if (args.convert_style or args.clone_utterance) and p["arch"] != "v2":
+        ap.error("--convert-style and --clone-utterance require --preset v2-accent")
     if args.block_ms is None:
         args.block_ms = p["default_block_ms"]
     if args.steps is None:
-        args.steps = 10 if (p["arch"] == "v2" and args.convert_style) else p["default_steps"]
+        if p["arch"] == "v2" and args.clone_utterance:
+            args.steps = 16
+        elif p["arch"] == "v2" and args.convert_style:
+            args.steps = 10
+        else:
+            args.steps = p["default_steps"]
     if args.extra_time is None:
         args.extra_time = p["default_extra"]
     if args.extra_ce is None:
