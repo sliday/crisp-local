@@ -70,6 +70,15 @@ final class Studio: ObservableObject {
         let engines = Engines(root: root)
         if settings.micAccent && engines.hasAccent {
             receive("STATE:LOADING_MODEL")
+            if settings.mode == .cloneAccent && engines.hasCloneAccent {
+                var args = ["--benchmark", "--input", original, "--output", processed]
+                if !settings.target.isEmpty { args += ["--ref", settings.target] }
+                let vref = (!settings.voice.isEmpty && FileManager.default.isReadableFile(atPath: settings.voice))
+                    ? settings.voice : original
+                args += ["--voice-ref", vref]
+                launch(Command(path: root + "/audio/live-accent/crisp-clone-accent", args: args), root: root)
+                return
+            }
             let args = settings.accentArguments + ["--benchmark", "--input", original, "--output", processed]
             launch(Command(path: root + "/audio/live-accent/crisp-accent", args: args), root: root)
             return

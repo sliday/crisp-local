@@ -24,12 +24,14 @@ enum Backend: String, Codable {
 }
 
 enum AccentMode: String, CaseIterable, Codable {
+    case cloneAccent = "clone-accent"
     case fast = "fast"
     case v2Accent = "v2-accent"
     case clarity = "clarity"
 
     var label: String {
         switch self {
+        case .cloneAccent: return "Cloned Voice + Accent (Parakeet Core ML + Kokoro)"
         case .fast: return "Fast Streaming (Seed-VC v1 · ~370 ms)"
         case .v2Accent: return "v2 Accent (Seed-VC v2 · ~635 ms)"
         case .clarity: return "Clarity (Whisper + BigVGAN · ~670 ms)"
@@ -71,8 +73,8 @@ struct AudioSettings: Codable, Equatable {
 
     var backend = Backend.deepFilter
     var micAccent = false, speakerAccent = false
-    var mode = AccentMode.fast
-    var target = "", lora = ""
+    var mode = AccentMode.cloneAccent
+    var target = "", voice = "", lora = ""
     var preservation = 0.75
 
     func enabled(_ side: Side) -> Bool { side == .mic ? micEnabled : speakerEnabled }
@@ -83,6 +85,18 @@ struct AudioSettings: Codable, Equatable {
         var args = ["--preset", mode.rawValue, "--voice-preserve", String(format: "%.2f", preservation)]
         if !target.isEmpty { args += ["--ref", target] }
         if !lora.isEmpty { args += ["--lora", lora] }
+        return args
+    }
+
+    func cloneAccentArguments(side: Side) -> [String] {
+        var args: [String] = []
+        if !target.isEmpty { args += ["--ref", target] }
+        if side == .mic && !voice.isEmpty && FileManager.default.isReadableFile(atPath: voice) {
+            args += ["--voice-ref", voice]
+        } else {
+            // Preserve caller's own voice on Speaker (and auto-lock first clean clause on Mic if un-enrolled)
+            args.append("--preserve-caller-voice")
+        }
         return args
     }
 
@@ -110,6 +124,9 @@ struct AudioSettings: Codable, Equatable {
             s.target = dict["accentRefPath"] as? String ?? ""
             s.lora = dict["accentLoraPath"] as? String ?? ""
             s.preservation = dict["accentVoicePreserve"] as? Double ?? 0.75
+            let defaultVoice = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("CrispLocal/my_voice_ref.wav").path
+            if FileManager.default.isReadableFile(atPath: defaultVoice) { s.voice = defaultVoice }
         }
         s.micUID = (dict["mic"] as? [String: Any])?["uid"] as? String ?? "auto"
         s.speakerUID = (dict["speaker"] as? [String: Any])?["uid"] as? String ?? "auto"
@@ -199,6 +216,13 @@ struct Engines {
 
     var hasNativeDF: Bool { FileManager.default.isExecutableFile(atPath: root + "/audio/live-df/native/target/release/crisp-df-native") }
     var hasAccent: Bool { accent.available }
+    var hasCloneAccent: Bool {
+        let fm = FileManager.default
+        return accent.available
+            && fm.isExecutableFile(atPath: root + "/audio/live-accent/crisp-clone-accent")
+            && fm.isExecutableFile(atPath: root + "/asr/worker")
+            && fm.isExecutableFile(atPath: root + "/asr/.build/release/LocalASR")
+    }
     var bvc: String { root + "/audio/live-bvc/crisp-bvc" }
     var hasBVC: Bool { FileManager.default.isExecutableFile(atPath: bvc) }
     var hasWerman: Bool { FileManager.default.isExecutableFile(atPath: root + "/audio/live-mic/.build/werman/live-mic") }
@@ -216,6 +240,12 @@ struct Engines {
         var args = live
         let engine: Engine
         if s.accent(side) && accent.available {
+            if s.mode == .cloneAccent && hasCloneAccent {
+                let cmd = Command(path: root + "/audio/live-accent/crisp-clone-accent",
+                                  args: live + s.cloneAccentArguments(side: side))
+                return Pipeline(command: cmd, signalBypass: true, accent: true,
+                                device: device.uid, virtualUID: endpoint.uid)
+            }
             engine = accent
             args += s.accentArguments
         } else if side == .mic && s.backend == .werman {

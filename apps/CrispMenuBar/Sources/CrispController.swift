@@ -27,6 +27,7 @@ final class CrispController: ObservableObject {
     @Published var lastBanner: String?
     @Published private(set) var launchAtLogin: Bool
     @Published private(set) var references: [String] = []
+    @Published private(set) var voices: [String] = []
     @Published private(set) var adapters: [String] = []
     @Published var autoIngestGbrain = false {
         didSet {
@@ -219,7 +220,43 @@ final class CrispController: ObservableObject {
             return result
         }
         references = files(["wav"], including: [settings.target])
+        let enrolledVoice = crispLocalDir.appendingPathComponent("my_voice_ref.wav").path
+        var voiceList: [String] = []
+        if FileManager.default.isReadableFile(atPath: enrolledVoice) { voiceList.append(enrolledVoice) }
+        if !settings.voice.isEmpty && !voiceList.contains(settings.voice) { voiceList.append(settings.voice) }
+        voices = voiceList
         adapters = files(["pt", "safetensors"], including: [settings.lora])
+    }
+
+    var canEnrollFromLastTest: Bool {
+        FileManager.default.isReadableFile(atPath: crispLocalDir.appendingPathComponent("studio-test/original.wav").path)
+    }
+
+    func enrollVoiceFromLastTest() {
+        let src = crispLocalDir.appendingPathComponent("studio-test/original.wav")
+        let dst = crispLocalDir.appendingPathComponent("my_voice_ref.wav")
+        let fm = FileManager.default
+        guard fm.isReadableFile(atPath: src.path) else {
+            lastBanner = "Record a short Test Mic clip first."
+            return
+        }
+        do {
+            if let attrs = try? fm.attributesOfItem(atPath: dst.path),
+               (attrs[.type] as? FileAttributeType) == .typeSymbolicLink {
+                lastBanner = "Refused symlinked voice reference path."
+                return
+            }
+            let tmp = crispLocalDir.appendingPathComponent(".my_voice_ref.\(UUID().uuidString).tmp")
+            defer { try? fm.removeItem(at: tmp) }
+            try fm.copyItem(at: src, to: tmp)
+            try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmp.path)
+            _ = try fm.replaceItemAt(dst, withItemAt: tmp)
+            settings.voice = dst.path
+            refreshAssets()
+            lastBanner = "Saved your voice reference (0600) for Cloned-Voice Accent."
+        } catch {
+            lastBanner = "Could not save voice reference: \(error.localizedDescription)"
+        }
     }
 
     func chooseAsset(_ key: WritableKeyPath<AudioSettings, String>) {

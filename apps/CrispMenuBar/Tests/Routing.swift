@@ -34,7 +34,9 @@ struct RoutingTests {
             let sinkUID = native ? uids[1] : "BlackHole2ch_UID"
             let tapUID = native ? uids[3] : "BlackHole16ch_UID"
 
-            let modes: [AccentMode?] = engines.hasAccent ? [nil, .fast, .v2Accent, .clarity] : [nil]
+            var modes: [AccentMode?] = [nil]
+            if engines.hasAccent { modes += [.fast, .v2Accent, .clarity] }
+            if engines.hasCloneAccent { modes.append(.cloneAccent) }
             for mode in modes {
                 settings.micAccent = mode != nil
                 settings.speakerAccent = mode != nil
@@ -45,6 +47,15 @@ struct RoutingTests {
                     precondition(args[args.firstIndex(of: "--in-device")! + 1] == (side == .mic ? "Fixture" : tap))
                     precondition(args[args.firstIndex(of: "--out-device")! + 1] == (side == .mic ? sink : "Fixture"))
                     precondition(route.virtualUID == (side == .mic ? sinkUID : tapUID))
+                    if mode == .cloneAccent {
+                        precondition(route.command.path.hasSuffix("/crisp-clone-accent"))
+                        precondition(route.signalBypass)
+                        if side == .speaker {
+                            // Never clone remote callers into the user's own enrolled voice
+                            precondition(args.contains("--preserve-caller-voice"))
+                            precondition(!args.contains("--voice-ref"))
+                        }
+                    }
                     if mode == nil && side == .speaker {
                         precondition(args.contains("--no-focus"))
                         precondition(args.contains("--no-agc"))

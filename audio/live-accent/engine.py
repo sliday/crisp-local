@@ -701,6 +701,25 @@ class StreamingAccentConverterV2:
         self._cat_len = torch.LongTensor([self.prompt_cond.size(1) + target_mel_frames]).to(self.device)
         self.hang_blocks = 0
 
+    @torch.no_grad()
+    def set_voice_ref_waveform(self, wav_16k_np, max_sec: float = 6.0):
+        """Update the CFM zero-shot speaker prompt dynamically from a 16 kHz mono waveform."""
+        voice_16k_np = _trim_at_pause(wav_16k_np, 16000, max_sec=max_sec, pad_silence_sec=0.0)
+        voice_16k_np = _soft_normalize(voice_16k_np, target_rms=0.09, max_peak=0.85)
+        voice_16k = torch.from_numpy(voice_16k_np).unsqueeze(0).to(self.device)
+        voice_sr = torchaudio.functional.resample(voice_16k, 16000, self.sr)
+        self.ref_mel = self.vc.mel_fn(voice_sr)
+        self.ref_mel_len = self.ref_mel.size(2)
+        with torch.autocast(device_type=self.device.type, dtype=self.dtype):
+            voice_wide = self.vc._process_content_features(voice_16k, is_narrow=False)
+            self.ref_style = self.vc.compute_style(voice_16k)
+            ref_f = self.ref_style.float()
+            self._ref_style_norm = ref_f.norm(dim=-1, keepdim=True)
+            self._ref_style_unit = F.normalize(ref_f, dim=-1)
+            self.prompt_cond, _ = self.vc.cfm_length_regulator(
+                voice_wide, ylens=torch.LongTensor([self.ref_mel_len]).to(self.device)
+            )
+
     @property
     def block_ms(self):
         return 1000.0 * self.block_frame / self.sr

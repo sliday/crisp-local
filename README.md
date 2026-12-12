@@ -142,15 +142,16 @@ Native arm64 **DeepFilterNet3 (48 kHz)** paired with zero-phase LSNR gating and 
 | Dual-bus crosstalk (Mic ↔ Speaker loopback) | **-120 dB** (`corr = 1.0000`) |
 
 ### 3. Live English Accent Clarity (`audio/live-accent/`)
-Optional real-time English voice/accent conversion on Apple Silicon GPU (`MPS`) using local Seed-VC v1 & v2:
+Optional on-device English accent clarity on Apple Silicon (`Core ML` + `ONNX` + `MPS`):
 
-| Preset | End-to-End Latency | RTF (M4 Max) | Intelligibility (WER) |
-| --- | --- | --- | --- |
-| `fast` (Seed-VC v1) | **~372 ms** | `0.298` | `0.0%` |
-| `v2-accent` (Seed-VC v2) | **~635 ms** | `0.596` | `0.0%` |
-| `clarity` (Seed-VC v2) | **~674 ms** | `0.62` | `0.0%` |
+| Preset | Architecture | Latency | RTF (M4 Max) | Intelligibility (WER) |
+| --- | --- | --- | --- | --- |
+| `clone-accent` (`crisp-clone-accent`) | **Core ML Parakeet → Kokoro-82M → Seed-VC v2 CFM** | **~0.9–1.5 s post-clause** | `0.72` | **0.0%** (24/24) |
+| `fast` (Seed-VC v1) | XLSR-tiny + DiT + HiFT | **~372 ms** | `0.298` | **0.0%** |
+| `v2-accent` (Seed-VC v2) | HuBERT-BSQ2048 + CFM + BigVGAN | **~635 ms** | `0.596` | **0.0%** |
+| `clarity` (Seed-VC v1) | Whisper-small + DiT + BigVGAN | **~674 ms** | `0.62` | **0.0%** |
 
-Also includes training kits for custom **Accent LoRAs** (`tools/training/accent-lora/`) and **Personal-Voice BVC** (`tools/training/personal-voice/`) with zero-overhead weight merging and ONNX opset 17 export.
+Run `./audio/live-accent/setup-clone-accent.sh` (after `./audio/live-accent/setup.sh` and `./asr/build`) to enable studio-quality Kokoro-82M + UK/AU/IE references for Cloned-Voice Accent, or test it directly via **Test Mic** in `Crisp.app`. Also includes training kits for custom **Accent LoRAs** (`tools/training/accent-lora/`) and **Personal-Voice BVC** (`tools/training/personal-voice/`) with zero-overhead weight merging and ONNX opset 17 export.
 
 ### 4. Bot-Free Meet Recorder, Local Coaching & Private `gbrain` Archive
 - **Consent-first Meet extension (`extension/`):** Captures only real Google Meet WebRTC receivers (authorized via install-specific ECDSA P-256 proofs and strict room/nonce bindings) plus your optional local mic track — never system alerts or other browser tabs.

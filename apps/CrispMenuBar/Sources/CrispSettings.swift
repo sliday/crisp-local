@@ -150,16 +150,34 @@ struct CrispSettings: View {
             }
             Section("Voice & Accent") {
                 Picker("Mode", selection: settings.mode) {
-                    ForEach(AccentMode.allCases, id: \.self) { mode in Text(mode.label).tag(mode) }
+                    ForEach(AccentMode.allCases, id: \.self) { mode in
+                        if mode != .cloneAccent || controller.engines.hasCloneAccent {
+                            Text(mode.label).tag(mode)
+                        }
+                    }
                 }
                 asset("Target Accent Reference", paths: controller.references, key: \.target, empty: "Default (US English)")
-                LabeledContent("Voice Preservation") {
-                    Slider(value: settings.preservation, in: 0...1, step: 0.01)
-                        .accessibilityLabel("Voice Preservation")
-                    Text(controller.settings.preservation, format: .percent.precision(.fractionLength(0)))
-                        .monospacedDigit().frame(width: 45)
+                if controller.settings.mode == .cloneAccent {
+                    asset("My Cloned Voice", paths: controller.voices, key: \.voice, empty: "Auto-lock first utterance")
+                    if controller.canEnrollFromLastTest {
+                        HStack {
+                            Spacer()
+                            Button("Use Last Test Mic Clip as My Voice") {
+                                controller.enrollVoiceFromLastTest()
+                            }
+                        }
+                    }
+                    Text("Clause-buffered (~1.0–1.8 s after pause): native Core ML Parakeet → Kokoro-82M → Seed-VC v2 voice clone. Incoming callers automatically preserve their own voice.")
+                        .font(.callout).foregroundStyle(.secondary)
+                } else {
+                    LabeledContent("Voice Preservation") {
+                        Slider(value: settings.preservation, in: 0...1, step: 0.01)
+                            .accessibilityLabel("Voice Preservation")
+                        Text(controller.settings.preservation, format: .percent.precision(.fractionLength(0)))
+                            .monospacedDigit().frame(width: 45)
+                    }
+                    asset("LoRA adapter", paths: controller.adapters, key: \.lora, empty: "None")
                 }
-                asset("LoRA adapter", paths: controller.adapters, key: \.lora, empty: "None")
             }
         }
     }
@@ -171,6 +189,7 @@ struct CrispSettings: View {
         case "en-gb-daniel": return "British English (Daniel)"
         case "en-au-karen": return "Australian English (Karen)"
         case "en-ie-moira": return "Irish English (Moira)"
+        case "my_voice_ref": return "My Voice (Enrolled)"
         default: return URL(fileURLWithPath: path).lastPathComponent
         }
     }
