@@ -31,7 +31,12 @@ const ALGO_DELAY_MS: f64 = 30.0;
 #[cfg(target_os = "macos")]
 extern "C" {
     fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+    fn pthread_self() -> usize;
+    fn pthread_mach_thread_np(thread: usize) -> u32;
+    fn mach_timebase_info(info: *mut u32) -> i32;
+    fn thread_policy_set(thread: u32, flavor: u32, policy: *const u32, count: u32) -> i32;
     fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize;
+    fn getppid() -> i32;
 }
 
 static BYPASS_FLAG: AtomicBool = AtomicBool::new(false);
@@ -174,6 +179,7 @@ impl SpectrumMeter16 {
 #[serde(rename_all = "camelCase")]
 struct MetricLine {
     in_rms: f32,
+    in_peak: f32,
     out_rms: f32,
     lsnr: f32,
     bypass: bool,
@@ -188,6 +194,30 @@ fn promote_dsp_thread_qos() {
         // QOS_CLASS_USER_INTERACTIVE = 0x21 — keeps the live 10 ms DSP loop on M4 Performance cores.
         let _ = pthread_set_qos_class_self_np(0x21, 0);
     }
+}
+
+/// Asks for real-time scheduling, as CoreAudio's own threads have: a busy Mac may delay a thread that
+/// only has a QoS class past its 10 ms deadline, and speech then jumps. False if macOS refuses.
+fn make_thread_realtime() -> bool {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let mut base = [0u32; 2]; // numer, denom
+        if mach_timebase_info(base.as_mut_ptr()) != 0 || base[0] == 0 {
+            return false;
+        }
+        let ticks = |us: u64| (us * 1000 * base[1] as u64 / base[0] as u64) as u32;
+        // period, computation, constraint, preemptible
+        let policy = [ticks(10_000), ticks(4_000), ticks(10_000), 1];
+        const THREAD_TIME_CONSTRAINT_POLICY: u32 = 2;
+        return thread_policy_set(
+            pthread_mach_thread_np(pthread_self()),
+            THREAD_TIME_CONSTRAINT_POLICY,
+            policy.as_ptr(),
+            policy.len() as u32,
+        ) == 0;
+    }
+    #[cfg(not(target_os = "macos"))]
+    false
 }
 
 // --- FFI bindings to libdeepfilter.dylib ---
@@ -1082,30 +1112,74 @@ fn resolve_device(spec: &str, is_input: bool) -> Result<Device, String> {
             host.default_output_device().ok_or_else(|| "No default output device".into())
         };
     }
-    let devs: Vec<Device> = if is_input {
-        host.input_devices().map_err(|e| e.to_string())?.collect()
-    } else {
-        host.output_devices().map_err(|e| e.to_string())?.collect()
+    // Right after a device comes or goes, every question to macOS is slow. So ask only the devices
+    // with a fitting name whether they have the wanted direction.
+    let usable = |d: &Device| {
+        if is_input {
+            d.supported_input_configs().is_ok_and(|mut c| c.next().is_some())
+        } else {
+            d.supported_output_configs().is_ok_and(|mut c| c.next().is_some())
+        }
     };
     let lower = trimmed.to_lowercase();
-    for d in &devs {
-        if let Ok(n) = d.name() {
-            if n.to_lowercase() == lower {
-                return Ok(d.clone());
-            }
-        }
-    }
-    for d in &devs {
-        if let Ok(n) = d.name() {
-            if n.to_lowercase().contains(&lower) {
-                return Ok(d.clone());
-            }
-        }
+    let named: Vec<(String, Device)> = host
+        .devices()
+        .map_err(|e| e.to_string())?
+        .filter_map(|d| Some((d.name().ok()?.to_lowercase(), d)))
+        .filter(|(n, _)| n.contains(&lower))
+        .collect();
+    let exact = named.iter().filter(|(n, _)| *n == lower);
+    if let Some((_, d)) = exact.chain(&named).find(|(_, d)| usable(d)) {
+        return Ok(d.clone());
     }
     Err(format!(
         "{} audio device not found: {trimmed}",
         if is_input { "Input" } else { "Output" }
     ))
+}
+
+/// Small fixed AUHAL buffer (256 frames = 5.3 ms @ 48 kHz) on wired devices that allow it.
+/// CoreAudio rejects sizes outside the device range, so everything else gets the device default.
+fn pick_buffer(sizes: &[cpal::SupportedBufferSize], is_bt: bool) -> BufferSize {
+    let allows = |s: &cpal::SupportedBufferSize| {
+        matches!(s, cpal::SupportedBufferSize::Range { min, max } if (*min..=*max).contains(&256))
+    };
+    if !is_bt && sizes.iter().any(allows) {
+        BufferSize::Fixed(256)
+    } else {
+        BufferSize::Default
+    }
+}
+
+/// Finds a device that vanished or changed format: cpal then pauses the stream silently.
+/// The engine exits on a stall, and Crisp.app restarts it on the current device.
+struct StreamWatchdog {
+    last_in: (u64, Instant),
+    last_out: (u64, Instant),
+}
+
+impl StreamWatchdog {
+    const LIMIT: Duration = Duration::from_secs(2);
+
+    fn new(now: Instant) -> Self {
+        Self { last_in: (0, now), last_out: (0, now) }
+    }
+
+    fn check(&mut self, in_callbacks: u64, out_callbacks: u64, now: Instant) -> Option<&'static str> {
+        if in_callbacks != self.last_in.0 {
+            self.last_in = (in_callbacks, now);
+        }
+        if out_callbacks != self.last_out.0 {
+            self.last_out = (out_callbacks, now);
+        }
+        if now.duration_since(self.last_in.1) > Self::LIMIT {
+            Some("Input device stopped delivering audio")
+        } else if now.duration_since(self.last_out.1) > Self::LIMIT {
+            Some("Output device stopped accepting audio")
+        } else {
+            None
+        }
+    }
 }
 
 fn pick_f32_config(
@@ -1129,12 +1203,8 @@ fn pick_f32_config(
             break;
         }
     }
-    // Use small fixed AUHAL buffer (256 frames = 5.3 ms @ 48 kHz) on wired devices; Default on Bluetooth
-    let buffer_size = if is_bt {
-        BufferSize::Default
-    } else {
-        BufferSize::Fixed(256)
-    };
+    let sizes: Vec<_> = ranges.iter().map(|r| r.buffer_size().clone()).collect();
+    let buffer_size = pick_buffer(&sizes, is_bt);
     StreamConfig {
         channels: chosen_ch,
         sample_rate: cpal::SampleRate(chosen_sr),
@@ -1142,17 +1212,40 @@ fn pick_f32_config(
     }
 }
 
+/// A mic on one input of a big audio interface must not get quieter with every unused input.
+#[inline]
+fn mix_to_mono(frame: &[f32]) -> f32 {
+    frame.iter().sum::<f32>() / (frame.len().min(2) as f32)
+}
+
 fn is_speaker_path(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     name.contains("blackhole 16ch") || name.contains("crisp speaker")
 }
 
+/// Moves a loaded model to the sound thread. Only one thread owns it at any time.
+struct Loaded(DeepFilterStream);
+unsafe impl Send for Loaded {}
+
+/// The longest time between two rounds of the sound loop, when it is long enough to lose sound.
+fn standstill(worst: Duration) -> Option<String> {
+    (worst > Duration::from_millis(25)).then(|| format!("Standstill: the noise engine paused for {} ms", worst.as_millis()))
+}
+
 fn cmd_live(args: &Args) -> Result<ExitCode, String> {
+    let parent = unsafe { getppid() };
     let (Some(lib_path), Some(model_path)) =
         find_assets(args.lib_path.as_deref(), args.model_path.as_deref())
     else {
         return Err("Cached libdeepfilter.dylib or DeepFilterNet3_onnx.tar.gz not found".into());
     };
+
+    // The model loads while macOS answers the questions about the devices.
+    let (atten_lim, beta) = (args.atten_lim, args.post_filter_beta);
+    let model = thread::Builder::new()
+        .stack_size(8 << 20)
+        .spawn(move || DeepFilterStream::new(&lib_path, &model_path, 1, atten_lim, beta, false).map(Loaded))
+        .map_err(|e| e.to_string())?;
 
     let in_dev = resolve_device(&args.in_device, true)?;
     let out_dev = resolve_device(&args.out_device, false)?;
@@ -1195,14 +1288,8 @@ fn cmd_live(args: &Args) -> Result<ExitCode, String> {
     let is_speaker_path = is_speaker_path(&in_name);
     let use_focus = !is_speaker_path && !args.no_focus;
 
-    let mut df = DeepFilterStream::new(
-        &lib_path,
-        &model_path,
-        1,
-        args.atten_lim,
-        args.post_filter_beta,
-        use_focus,
-    )?;
+    let Loaded(mut df) = model.join().map_err(|_| "The noise model did not load".to_string())??;
+    df.post[0].focus = use_focus;
     df.warmup(10);
 
     // Wait-free lock-free SPSC ring buffers: zero mutexes in CoreAudio HAL callbacks
@@ -1214,6 +1301,9 @@ fn cmd_live(args: &Args) -> Result<ExitCode, String> {
     let stop = Arc::new(AtomicBool::new(false));
     let in_overruns = Arc::new(AtomicU64::new(0));
     let out_underruns = Arc::new(AtomicU64::new(0));
+    let in_callbacks = Arc::new(AtomicU64::new(0));
+    let out_callbacks = Arc::new(AtomicU64::new(0));
+    let device_lost = Arc::new(AtomicBool::new(false));
 
     {
         let stop_sig = Arc::clone(&stop);
@@ -1224,11 +1314,14 @@ fn cmd_live(args: &Args) -> Result<ExitCode, String> {
 
     let stop_in = Arc::clone(&stop);
     let over_in = Arc::clone(&in_overruns);
+    let calls_in = Arc::clone(&in_callbacks);
+    let lost_in = Arc::clone(&device_lost);
     let speaker_stereo = is_speaker_path && in_ch >= 2;
     let in_stream = in_dev
         .build_input_stream(
             &in_cfg,
             move |data: &[f32], _| {
+                calls_in.fetch_add(1, Ordering::Relaxed);
                 if stop_in.load(Ordering::Relaxed) {
                     return;
                 }
@@ -1240,25 +1333,20 @@ fn cmd_live(args: &Args) -> Result<ExitCode, String> {
                     let _ = in_prod.push_slice(data);
                 } else if speaker_stereo {
                     // Speaker route: mix stereo channels 1+2 only
-                    for f in 0..frames {
-                        let base = f * in_ch;
-                        let mono = 0.5 * (data[base] + data[base + 1]);
-                        let _ = in_prod.try_push(mono);
+                    for frame in data.chunks_exact(in_ch) {
+                        let _ = in_prod.try_push(mix_to_mono(&frame[..2]));
                     }
                 } else {
-                    let inv = 1.0 / (in_ch as f32);
-                    for f in 0..frames {
-                        let base = f * in_ch;
-                        let mut sum = 0.0f32;
-                        for c in 0..in_ch {
-                            sum += data[base + c];
-                        }
-                        let _ = in_prod.try_push(sum * inv);
+                    for frame in data.chunks_exact(in_ch) {
+                        let _ = in_prod.try_push(mix_to_mono(frame));
                     }
                 }
             },
-            |err| {
+            move |err| {
                 let _ = writeln!(io::stderr(), "Input stream error: {err}");
+                if matches!(err, cpal::StreamError::DeviceNotAvailable) {
+                    lost_in.store(true, Ordering::Relaxed);
+                }
             },
             None,
         )
@@ -1272,10 +1360,13 @@ fn cmd_live(args: &Args) -> Result<ExitCode, String> {
 
     let stop_out = Arc::clone(&stop);
     let under_out = Arc::clone(&out_underruns);
+    let calls_out = Arc::clone(&out_callbacks);
+    let lost_out = Arc::clone(&device_lost);
     let out_stream = out_dev
         .build_output_stream(
             &out_cfg,
             move |data: &mut [f32], _| {
+                calls_out.fetch_add(1, Ordering::Relaxed);
                 if stop_out.load(Ordering::Relaxed) {
                     data.fill(0.0);
                     return;
@@ -1300,8 +1391,11 @@ fn cmd_live(args: &Args) -> Result<ExitCode, String> {
                     }
                 }
             },
-            |err| {
+            move |err| {
                 let _ = writeln!(io::stderr(), "Output stream error: {err}");
+                if matches!(err, cpal::StreamError::DeviceNotAvailable) {
+                    lost_out.store(true, Ordering::Relaxed);
+                }
             },
             None,
         )
@@ -1326,8 +1420,10 @@ fn cmd_live(args: &Args) -> Result<ExitCode, String> {
 
     let mut frames_done: u64 = 0;
     let mut total_ms: f64 = 0.0;
+    let mut worst_ms: f64 = 0.0; // slowest frame since the last status line
     let mut last_status = Instant::now();
     let mut last_metric = Instant::now();
+    let mut in_peak = 0.0f32; // since the last METRIC line
     let use_agc = args.agc.unwrap_or(true);
     let mut agc = if use_agc { Some(AdaptiveAgc::new()) } else { None };
     let meter = SpectrumMeter16::new();
@@ -1350,9 +1446,34 @@ fn cmd_live(args: &Args) -> Result<ExitCode, String> {
     let in_trim_target = ((in_sr as usize) * if is_bt { 35 } else { 15 }) / 1000;
     let out_trim_high = ((out_sr as usize) * if is_bt { 90 } else { 45 }) / 1000;
 
-    promote_dsp_thread_qos();
+    if !make_thread_realtime() {
+        promote_dsp_thread_qos();
+    }
 
+    let mut watchdog = StreamWatchdog::new(Instant::now());
+    let mut last_health = Instant::now();
+    let mut last_round = Instant::now();
+    let mut worst_round = Duration::ZERO; // since the last status line
     while !stop.load(Ordering::Relaxed) {
+        worst_round = worst_round.max(last_round.elapsed());
+        last_round = Instant::now();
+        if last_health.elapsed() >= Duration::from_millis(250) {
+            last_health = Instant::now();
+            // Crisp.app crashed or was killed: never keep a microphone open without it.
+            if unsafe { getppid() } != parent {
+                return Err("Parent process ended".into());
+            }
+            if device_lost.load(Ordering::Relaxed) {
+                return Err("Audio device disconnected".into());
+            }
+            if let Some(reason) = watchdog.check(
+                in_callbacks.load(Ordering::Relaxed),
+                out_callbacks.load(Ordering::Relaxed),
+                last_health,
+            ) {
+                return Err(reason.into());
+            }
+        }
         let mut avail = in_cons.occupied_len();
         if avail > in_trim_high {
             let drop_n = avail - in_trim_target;
@@ -1424,10 +1545,13 @@ fn cmd_live(args: &Args) -> Result<ExitCode, String> {
 
             frames_done += 1;
             total_ms += dt;
+            worst_ms = worst_ms.max(dt);
+            in_peak = frame_in.iter().fold(in_peak, |p, v| p.max(v.abs()));
 
             if last_metric.elapsed() >= Duration::from_millis(50) {
                 let m = MetricLine {
                     in_rms: (PostProcessor::rms(&frame_in) * 10000.0).round() / 10000.0,
+                    in_peak: (in_peak * 1000.0).round() / 1000.0,
                     out_rms: (PostProcessor::rms(&frame_out) * 10000.0).round() / 10000.0,
                     lsnr: (lsnr * 10.0).round() / 10.0,
                     bypass: is_bypass,
@@ -1438,18 +1562,24 @@ fn cmd_live(args: &Args) -> Result<ExitCode, String> {
                     let _ = log_tx.try_send(format!("METRIC {line}"));
                 }
                 last_metric = Instant::now();
+                in_peak = 0.0;
             }
 
             if last_status.elapsed() >= Duration::from_secs(1) {
                 let avg = total_ms / (frames_done.max(1) as f64);
                 let _ = log_tx.try_send(format!(
-                    "DF3 live | {avg:5.2} ms/10ms | LSNR {lsnr:+5.1} dB | bypass={} agc={} | in_over={} out_under={}",
+                    "DF3 live | {avg:5.2} ms/10ms | LSNR {lsnr:+5.1} dB | bypass={} agc={} | in_over={} out_under={} | max={worst_ms:.2}",
                     if is_bypass { 1 } else { 0 },
                     if use_agc { 1 } else { 0 },
                     in_overruns.load(Ordering::Relaxed),
                     out_underruns.load(Ordering::Relaxed)
                 ));
+                if let Some(line) = standstill(worst_round) {
+                    let _ = log_tx.try_send(line);
+                }
                 last_status = Instant::now();
+                worst_ms = 0.0;
+                worst_round = Duration::ZERO;
             }
         }
     }
@@ -1494,6 +1624,52 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_grants_real_time_scheduling() {
+        assert!(thread::spawn(make_thread_realtime).join().unwrap());
+    }
+
+    #[test]
+    fn watchdog_reports_a_stalled_direction_once_the_limit_passes() {
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        let mut dog = StreamWatchdog::new(t0);
+        assert_eq!(dog.check(10, 10, at(1000)), None);
+        assert_eq!(dog.check(20, 20, at(2500)), None);
+        assert_eq!(dog.check(20, 30, at(3500)), None);
+        assert_eq!(dog.check(20, 40, at(4600)), Some("Input device stopped delivering audio"));
+
+        let mut dog = StreamWatchdog::new(t0);
+        assert_eq!(dog.check(10, 10, at(1000)), None);
+        assert_eq!(dog.check(20, 10, at(3100)), Some("Output device stopped accepting audio"));
+    }
+
+    #[test]
+    fn only_a_long_pause_is_a_standstill() {
+        assert_eq!(standstill(Duration::from_millis(12)), None);
+        assert_eq!(standstill(Duration::from_millis(40)).unwrap(), "Standstill: the noise engine paused for 40 ms");
+    }
+
+    #[test]
+    fn small_buffer_is_requested_only_where_the_device_allows_it() {
+        let range = |min, max| cpal::SupportedBufferSize::Range { min, max };
+        assert_eq!(pick_buffer(&[range(15, 4096)], false), BufferSize::Fixed(256));
+        assert_eq!(pick_buffer(&[range(512, 4096)], false), BufferSize::Default);
+        assert_eq!(pick_buffer(&[range(15, 4096)], true), BufferSize::Default);
+        assert_eq!(pick_buffer(&[], false), BufferSize::Default);
+    }
+
+    #[test]
+    fn unused_inputs_do_not_make_the_microphone_quieter() {
+        assert_eq!(mix_to_mono(&[0.4]), 0.4);
+        assert_eq!(mix_to_mono(&[0.4, 0.2]), 0.3);
+        for inputs in [4, 8, 16] {
+            let mut frame = vec![0.0f32; inputs];
+            frame[inputs - 1] = 0.4;
+            assert_eq!(mix_to_mono(&frame), mix_to_mono(&[0.4, 0.0]), "{inputs} inputs");
+        }
+    }
 
     #[test]
     fn caller_audio_never_uses_near_field_focus() {

@@ -559,8 +559,13 @@ static int start(NSString *mic, NSString *sink, AudioDeviceID m,
   uint64_t beforeIn = 0, beforeOut = 0;
   int tick = 0, silentSecs = 0;
   BOOL tty = isatty(STDERR_FILENO) != 0;
+  pid_t parent = getppid();
   while (!stopped && !atomic_load(&r.bad) && !atomic_load(&r.b.failed)) {
     usleep(250000);
+    if (getppid() != parent) {
+      fputs("Parent process ended; microphone closed.\n", stderr);
+      break;
+    }
     ++tick;
     if (tick % 4 == 0) {
       uint32_t inM = atomic_exchange_explicit(&r.inPeakMilli, 0, memory_order_relaxed);

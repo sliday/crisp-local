@@ -45,6 +45,8 @@ sys.path.insert(0, str(VENDOR))
 
 import librosa
 import numpy as np
+
+from route_guard import RouteGuard, stream_devices
 import soundfile as sf
 import torch
 import torch.nn as nn
@@ -1342,8 +1344,13 @@ def cmd_live(args):
             f"{out_info['name']} ({actual_out_sr} Hz). Ctrl-C stops.\n"
         )
         sys.stderr.flush()
+        guard = RouteGuard(devices=stream_devices(in_stream, out_stream)).__enter__()
         while not stop:
             mono_in = in_fifo.pop_wait(in_block, timeout=0.15)
+            lost = guard.check(mono_in is not None)
+            if lost:
+                sys.stderr.write(f"Error: {lost}\n")
+                return 1
             if mono_in is None:
                 continue
             chunk_16k = in_resampler.process(mono_in)

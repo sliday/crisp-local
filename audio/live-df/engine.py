@@ -27,6 +27,8 @@ import numpy as np
 import soundfile as sf
 from scipy import signal as sp_signal
 
+sys.path.append(str(Path(__file__).resolve().parents[1] / "live-accent"))
+from route_guard import RouteGuard, stream_devices  # noqa: E402
 from deepfilternet_slim import MODEL_SHA256, MODEL_VERSION, runtime_assets
 
 ENGINE_NAME = "deepfilternet3-libdf"
@@ -876,7 +878,7 @@ def cmd_live(args: argparse.Namespace) -> int:
                 dtype="float32",
                 latency=stream_latency,
                 callback=in_cb,
-            ),
+            ) as in_stream,
             sd.OutputStream(
                 device=out_idx,
                 channels=out_ch,
@@ -885,10 +887,15 @@ def cmd_live(args: argparse.Namespace) -> int:
                 dtype="float32",
                 latency=stream_latency,
                 callback=out_cb,
-            ),
+            ) as out_stream,
         ):
+            guard = RouteGuard(devices=stream_devices(in_stream, out_stream)).__enter__()
             while not stop_event.is_set():
                 raw_in = in_fifo.pop_wait(pop_in_frames, timeout=0.05)
+                problem = guard.check(raw_in is not None)
+                if problem:
+                    sys.stderr.write(f"Error: {problem}\n")
+                    return 1
                 if raw_in is None:
                     continue
                 chunk_48k = in_resampler.process(raw_in)

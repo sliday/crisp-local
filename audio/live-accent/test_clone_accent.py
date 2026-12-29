@@ -4,6 +4,7 @@ import os
 import stat
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -12,6 +13,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import clone_accent as ca  # noqa: E402
+from route_guard import RouteGuard, device_alive, stream_devices  # noqa: E402
 
 
 class TestCloneAccent(unittest.TestCase):
@@ -119,6 +121,42 @@ class TestCloneAccent(unittest.TestCase):
         self.assertLess(abs(full.size - 48000), 64)
         max_step = float(np.max(np.abs(np.diff(full[4800:40000]))))
         self.assertLess(max_step, 0.045)
+
+    def test_route_guard_ends_the_engine_when_audio_or_the_app_is_gone(self) -> None:
+        now, parent = [0.0], [77]
+        guard = RouteGuard(limit=3.0, clock=lambda: now[0], ppid=lambda: parent[0])
+        now[0] = 2.9
+        self.assertIsNone(guard.check(got_audio=False))
+        self.assertIsNone(guard.check(got_audio=True))
+        now[0] = 5.8
+        self.assertIsNone(guard.check(got_audio=False))
+        now[0] = 6.0
+        self.assertEqual(guard.check(got_audio=False), "Input device stopped delivering audio")
+        self.assertIsNone(guard.check(got_audio=True))
+        parent[0] = 1
+        self.assertEqual(guard.check(got_audio=True), "Parent process ended")
+
+    def test_route_guard_ends_the_engine_when_a_device_is_unplugged(self) -> None:
+        """macOS moves the stream to the default microphone, so audio keeps coming from the wrong device."""
+        alive = {41: True, 42: True}
+        with RouteGuard(devices=[41, 42], alive=alive.__getitem__, poll=0.005) as guard:
+            time.sleep(0.05)
+            self.assertIsNone(guard.check(got_audio=True))
+            alive[41] = False
+            time.sleep(0.05)
+            self.assertEqual(guard.check(got_audio=True), "Audio device disconnected")
+
+    def test_route_guard_ignores_one_failed_device_read(self) -> None:
+        answers = iter([True, False] + [True] * 1000)
+        with RouteGuard(devices=[41], alive=lambda _d: next(answers), poll=0.005) as guard:
+            time.sleep(0.05)
+            self.assertIsNone(guard.check(got_audio=True))
+
+    def test_device_alive_reads_coreaudio(self) -> None:
+        import sounddevice as sd
+
+        self.assertFalse(device_alive(0x7FFFFFF0))
+        self.assertTrue(callable(stream_devices) and hasattr(sd, "_libname"))
 
 
 if __name__ == "__main__":

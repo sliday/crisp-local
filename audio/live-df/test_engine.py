@@ -47,13 +47,13 @@ class TestDeepFilterEngine(unittest.TestCase):
                 df.process_interleaved_frame(tone)
             for _ in range(60):
                 noisy = tone + rng.normal(0.0, 0.01, size=tone.shape).astype(np.float32)
-                t0 = time.perf_counter()
+                t0 = time.process_time()  # CPU cost: wall time only measures how busy this Mac is
                 out, _lsnr = df.process_interleaved_frame(noisy)
-                times_ms.append((time.perf_counter() - t0) * 1000.0)
+                times_ms.append((time.process_time() - t0) * 1000.0)
                 self.assertEqual(out.shape, (engine.FRAME_LENGTH, 1))
                 self.assertTrue(np.all(np.isfinite(out)))
         p95 = float(np.percentile(times_ms, 95))
-        self.assertLess(p95, 3.0, f"DF3 p95 frame time too high: {p95:.2f} ms")
+        self.assertLess(p95, 3.0, f"DF3 p95 CPU time per frame too high: {p95:.2f} ms")
 
     def test_adaptive_agc_c1_soft_limiter_and_gain(self) -> None:
         agc = engine.AdaptiveAGC()

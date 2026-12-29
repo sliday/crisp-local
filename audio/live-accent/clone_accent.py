@@ -27,6 +27,8 @@ from typing import Optional
 
 import librosa
 import numpy as np
+
+from route_guard import RouteGuard, stream_devices
 import soundfile as sf
 
 ROOT = Path(__file__).resolve().parent
@@ -759,8 +761,13 @@ def cmd_live(args: argparse.Namespace) -> int:
             in_resampler = StreamingResampler1D(actual_in_sr, 16000)
             bypass_resampler = StreamingResampler1D(actual_in_sr, actual_out_sr)
 
+            guard = RouteGuard(devices=stream_devices(in_stream, out_stream)).__enter__()
             while not stop.is_set():
                 mono = in_fifo.pop_wait(pop_n, timeout=0.05)
+                lost = guard.check(mono is not None)
+                if lost:
+                    sys.stderr.write(f"Error: {lost}\n")
+                    return 1
                 if mono is None:
                     continue
                 rms = float(np.sqrt(np.mean(mono * mono) + 1e-12))

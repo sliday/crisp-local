@@ -1,5 +1,7 @@
 #include "worker.h"
 #include "core.h"
+#include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -15,8 +17,17 @@ typedef struct WermanWorker {
   _Atomic int stop;
   float in[SLOTS][FRAME];
 } Worker;
+// A busy Mac must not delay the 10 ms blocks. Without this the thread still works at normal priority.
+static void make_realtime(void) {
+  mach_timebase_info_data_t base;
+  if (mach_timebase_info(&base) != KERN_SUCCESS || !base.numer) return;
+  uint32_t ms = (uint32_t)(1000000ull * base.denom / base.numer);
+  thread_time_constraint_policy_data_t p = {10 * ms, 4 * ms, 10 * ms, 1};
+  thread_policy_set(pthread_mach_thread_np(pthread_self()), THREAD_TIME_CONSTRAINT_POLICY, (thread_policy_t)&p, THREAD_TIME_CONSTRAINT_POLICY_COUNT);
+}
 static void *run(void *arg) {
   Worker *w = arg;
+  make_realtime();
   const struct timespec nap = {0, 500000};
   while (!atomic_load(&w->stop) && !atomic_load(&w->b->failed)) {
     uint64_t r = atomic_load_explicit(&w->tail, memory_order_relaxed);

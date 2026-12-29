@@ -28,6 +28,8 @@ test-werman: werman
 	test "$$(./live-mic --backend rnnoise backend)" = RNNoise
 	! ./live-mic --backend typo backend
 	node tests/werman-bench.mjs
+	$(CC) -O2 -std=gnu11 -Wall -Wextra -Werror -DCRISP_WERMAN -Isrc -Iwerman tests/worker.c werman/worker.c src/bridge.c -o .build/worker-test
+	.build/worker-test
 	B=.build/werman/live-mic /bin/sh tests/route.sh
 
 .build/crisp-mic-alias: src/alias.m

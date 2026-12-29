@@ -297,7 +297,8 @@ static int run(NSString *uid, Endpoints e) {
           "LIVE: BlackHole 16ch channels 1+2 (%u Hz) -> local RNNoise -> %s "
           "(%u Hz). Ctrl-C stops.\n",
           e.inputRate, uid.UTF8String, e.outputRate);
-  while (!stopped && !atomic_load(&r.bad)) {
+  pid_t parent = getppid();
+  while (!stopped && !atomic_load(&r.bad) && getppid() == parent) {
     // Let HAL deliver property notifications even when they target the CLI main
     // run loop.
     if (CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.1, false) ==

@@ -8,9 +8,10 @@ BIN := $(BUNDLE)/Contents/MacOS/CrispVirtualAudio
 .PHONY: all test
 all:
 	plutil -lint Info.plist
-	mkdir -p $(dir $(BIN))
+	mkdir -p $(dir $(BIN)) .build/tmp
 	cp Info.plist $(BUNDLE)/Contents/
-	$(CC) $(FLAGS) $(addprefix -arch ,$(ARCHS)) -bundle -fvisibility=hidden CrispVirtualAudio.c $(FRAMEWORKS) -o $(BIN)
+	TMPDIR="$(CURDIR)/.build/tmp" $(CC) $(FLAGS) $(addprefix -arch ,$(ARCHS)) -bundle -fvisibility=hidden CrispVirtualAudio.c $(FRAMEWORKS) -o $(BIN)
+	@rmdir .build/tmp/* 2>/dev/null || true  # clang leaves an empty folder per build for two architectures
 	codesign --force --deep --sign - $(BUNDLE)
 	codesign --verify --strict --deep $(BUNDLE)
 
