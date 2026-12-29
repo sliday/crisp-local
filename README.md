@@ -73,6 +73,18 @@ export CRISP_SELF_NAME="Your Name"
 
 #### 4. Verify Installation (Offline & Hardware Checks)
 ```bash
+# Everything in one command: builds, unit tests, noise benchmarks and live CoreAudio lanes (~3 min).
+# Opens no physical microphone or speaker, and skips the live lanes during a call.
+./bin/crisp-test                # exit 0 = passed; report in artifacts/test-report.json
+./bin/crisp-test --quick        # no benchmarks, no live audio
+./bin/crisp-test --only signal  # one job; --list shows the names
+./bin/crisp-test --failed       # only what failed in the last run
+./bin/crisp-test --soak 3600    # one-hour engine soak
+./Crisp.app/Contents/MacOS/Crisp --self-test  # are both call routes ready right now?
+```
+
+The individual suites behind it:
+```bash
 # Full JS / security / extension / review regression suite (204 tests)
 node --test extension/tests/*.test.mjs tests/*.test.mjs tests/browser/broker.test.mjs review/test.mjs
 node speakers/test-speakers.mjs
@@ -96,8 +108,11 @@ audio/live-df/.venv/bin/python audio/live-df/test_engine.py
 
 #### 5. Launch & Final User Steps
 ```bash
-open ./Crisp.app
+./bin/install-app   # builds, installs /Applications/Crisp.app and restarts it; refuses during a call, or waits with --wait
+./bin/install-app --list       # earlier copies; --rollback puts the newest one back
 ```
+The installed app still uses the engines in this folder, so keep the folder in place.
+
 Then guide the user through the **manual GUI steps**:
 1. **Install the native MIT audio driver (outside a call):** In `Crisp → Settings (⌘,) → Devices & Routing`, click **Install Crisp Audio Driver…** (or run `./audio/driver/install.sh` in Terminal). Existing BlackHole 2ch/16ch setups continue to work automatically if you skip this step.
 2. **Load the unpacked browser extension:** Open `chrome://extensions` (or `aside://extensions`), enable **Developer mode**, click **Load unpacked**, and select the `extension/` folder inside this repo.
@@ -171,17 +186,21 @@ Run `./audio/live-accent/setup-clone-accent.sh` (after `./audio/live-accent/setu
 ## Everyday CLI Commands
 
 ```bash
-./bin/crisp doctor                        # Check local dependencies
+./bin/crisp doctor [--json]               # Check local dependencies, call routes and the last call; exit code 1 when not ready
+eval "$(./bin/crisp completion)"          # Tab completion of commands and recording titles in zsh
 ./bin/crisp models                        # List installed Parakeet, Whisper & local Ollama models
-./bin/crisp list                          # List recordings & status
-./bin/crisp play [ID]                     # Open local HTML review player (Cleaned | Original toggle)
-./bin/crisp how [ID]                      # Print local coaching report
+./bin/crisp list [WORDS | --all] [--since 7d] [--json] # Last ten recordings; WORDS filter the titles; --largest shows what fills the disk
+./bin/crisp calls [--rough] [--since 7d] [--nameless] [--copy | --json]  # Last ten calls: trouble only, new only, or without names
+./bin/crisp search WORDS                 # Find words in recent titles and transcripts
+./bin/crisp play [ID | TITLE WORDS]       # Open local HTML review player (Cleaned | Original toggle)
+./bin/crisp how [ID | TITLE WORDS]        # Print local coaching report; the first 8 characters of an ID are enough
 ./bin/crisp clean ID --model gemma4:e4b-mlx # Re-clean a transcript with a local Ollama model
 ./bin/crisp settings --auto-ingest on --asr parakeet --cleanup-model gemma4:e4b-mlx
 ./bin/crisp ingest-all                    # Ingest all reviewed recordings into private gbrain
 ./bin/crisp voices list                   # Manage consented voice profiles
 ./bin/crisp import --title NAME --transcript FILE --audio MIXED
 ./review/search "roadmap"                 # Keyword search in Crisp Private Brain
+./bin/crisp-test                          # Run every automated check
 ./bin/crisp-test-audio                    # Run full audio + DSP + loopback test suite
 ```
 

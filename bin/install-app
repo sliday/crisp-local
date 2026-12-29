@@ -1,0 +1,102 @@
+#!/bin/sh
+# Builds Crisp.app, installs it in /Applications and restarts it. Refuses during a call.
+#   --wait      wait for the end of a call instead
+#   --rollback  put the newest replaced copy back
+#   --list      show the replaced copies (five stay in apps/CrispMenuBar/.build/previous)
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+DEST=${CRISP_INSTALL_DIR:-/Applications}   # another folder: install only, leave the running app alone
+APP="$DEST/Crisp.app"
+WORK=${CRISP_INSTALL_WORK:-"$ROOT/apps/CrispMenuBar/.build"}
+
+running() { pgrep -x Crisp | while read -r pid; do [ "$(ps -o comm= -p "$pid")" = "$APP/Contents/MacOS/Crisp" ] && echo "$pid"; done || true; }
+# An engine runs as a child. When it is broken, Crisp carries the sound itself, and only macOS knows that.
+in_call() {
+  for pid in $(running); do
+    if pgrep -P "$pid" >/dev/null || pmset -g assertions | grep -q "Created for PID: $pid\."; then return 0; fi
+  done
+  return 1
+}
+length() { for pid in $(running); do for child in $(pgrep -P "$pid" || true); do ps -o etime= -p "$child" || true; done; done | tr -d ' ' | sort -r | head -1; }
+WAIT=; if [ "${1:-}" = --wait ]; then WAIT=1; shift; fi
+hold() {  # with --wait: until the call is over
+  [ -n "$WAIT" ] || return 0
+  in_call || return 0
+  time=$(length)
+  echo "Crisp is working in a call${time:+ (for $time)}. The install starts when the call ends. Stop with Ctrl-C."
+  while in_call; do sleep 3; done
+}
+fail() { echo "$1" >&2; exit 1; }
+
+SRC="$WORK/install/Crisp.app"
+case "${1:-}" in
+  "" | --rollback) ;;
+  --list)
+    ls -dr "$WORK"/previous/Crisp-*.app 2>/dev/null | while read -r old; do
+      stamp=$(basename "$old" .app); stamp=${stamp#Crisp-}
+      echo "$(date -j -f %Y%m%d-%H%M%S "$stamp" '+%Y-%m-%d %H:%M')  $(plutil -extract CrispCommit raw "$old/Contents/Info.plist" 2>/dev/null || echo unknown)"
+    done
+    exit 0 ;;
+  *) echo "Usage: bin/install-app [--wait] [--rollback | --list]" >&2; exit 64 ;;
+esac
+if grep -q '"menuAutoDetect" *: *false' "$HOME/Library/Application Support/Crisp Audio Setup/devices.json" 2>/dev/null && in_call; then
+  fail "Auto-detect is off, so Crisp always works and this script cannot see where a call ends. After the call, quit Crisp and run this again."
+fi
+hold
+if in_call; then fail "Crisp is working in a call. Run this again after the call, or use --wait."; fi
+mkdir -p "$WORK"
+for dir in "$DEST" "$WORK"; do
+  [ "$(df -k "$dir" | awk 'NR == 2 { print $4 }')" -ge 102400 ] || fail "Less than 100 MB is free for $dir. Nothing was changed."
+done
+
+if [ "${1:-}" = --rollback ]; then
+  SRC=$(ls -d "$WORK"/previous/Crisp-*.app 2>/dev/null | tail -1)
+  [ -n "$SRC" ] || fail "No earlier copy to go back to."
+  echo "Going back to $(basename "$SRC")"
+elif [ -n "${CRISP_INSTALL_FROM:-}" ]; then SRC=$CRISP_INSTALL_FROM   # tests bring their own app
+else CRISP_APP_OUT="$SRC" "$ROOT/apps/CrispMenuBar/build.sh" >"$WORK/install.log" 2>&1 || { cat "$WORK/install.log" >&2; exit 1; }
+fi
+
+NEW="$DEST/.Crisp.new.$$"
+trap 'case "$NEW" in "$DEST"/.Crisp.new.*) [ ! -d "$NEW" ] || mv "$NEW" "$WORK/failed-install.$$";; esac' EXIT
+ditto "$SRC" "$NEW"
+codesign --verify --strict "$NEW"
+# The new copy checks itself before it takes the place of a working one. 1 means that a device or cable is missing, not a bad app.
+ready=0
+perl -e 'alarm 30; exec @ARGV' "$NEW/Contents/MacOS/Crisp" --self-test >/dev/null 2>&1 || ready=$?
+[ "$ready" -le 1 ] || fail "The new app does not start (code $ready). Nothing was changed."
+hold
+if in_call; then fail "A call started during the install. Nothing was changed. Run this again after the call."; fi
+
+changed=
+if [ -d "$APP" ]; then
+  changed="It replaces the copy from $(date -r "$(stat -f %m "$APP/Contents/MacOS/Crisp")" '+%Y-%m-%d %H:%M')"
+  files=$(find "$ROOT/apps/CrispMenuBar/Sources" -name '*.swift' -newer "$APP/Contents/MacOS/Crisp" -exec basename {} .swift \; | sort | tr '\n' ' ' | sed 's/ $//; s/ /, /g')
+  [ "${1:-}" = --rollback ] || changed="$changed. Changed since then: ${files:-no app code}"
+fi
+was=$(running)
+for pid in $was; do kill "$pid"; done
+for pid in $was; do i=0; while kill -0 "$pid" 2>/dev/null && [ $i -lt 30 ]; do sleep 0.1; i=$((i + 1)); done; done
+if [ -d "$APP" ]; then
+  mkdir -p "$WORK/previous"
+  while old="$WORK/previous/Crisp-$(date +%Y%m%d-%H%M%S).app"; [ -e "$old" ]; do sleep 0.2; done
+  mv "$APP" "$old"
+fi
+mv "$NEW" "$APP"
+# Five earlier copies stay for --rollback. Older ones go to the Trash.
+ls -dr "$WORK"/previous/Crisp-*.app 2>/dev/null | tail -n +6 | while read -r old; do mv "$old" "${CRISP_TRASH:-$HOME/.Trash}/"; done
+if [ "$DEST" = /Applications ]; then
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP" || true
+  open "$APP"
+fi
+echo "Installed $APP"
+[ -z "$changed" ] || echo "$changed"
+REPORT=${CRISP_TEST_REPORT:-"$ROOT/artifacts/test-report.json"}
+if [ "${1:-}" != --rollback ] && passed=$(plutil -extract passed raw -o - "$REPORT" 2>/dev/null) && failed=$(plutil -extract failed raw -o - "$REPORT" 2>/dev/null); then
+  newer=$(find "$ROOT/apps/CrispMenuBar/Sources" "$ROOT/audio/live-df/native/src" -type f -newer "$REPORT" | head -1)
+  part=; [ "$(plutil -extract complete raw -o - "$REPORT" 2>/dev/null)" = true ] || part=" (not all checks)"
+  hours=$(( ($(date +%s) - $(stat -f %m "$REPORT")) / 3600 ))
+  [ $hours -lt 24 ] || part="$part, $((hours / 24)) days ago"
+  echo "Last test run: $passed passed, $failed failed$part${newer:+. The code changed after it, so run bin/crisp-test}"
+fi
+[ "$ready" = 0 ] || echo "A call cannot start yet. bin/crisp doctor says what is missing."
