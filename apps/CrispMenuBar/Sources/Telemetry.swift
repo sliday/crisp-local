@@ -1,6 +1,7 @@
 import Combine
 import CoreGraphics
 import Foundation
+import os
 
 struct Metric: Decodable {
     let inRms, outRms: Double
@@ -8,6 +9,7 @@ struct Metric: Decodable {
     let bypass: Bool
     let inBands, outBands: [Double]?
     var activityOnly: Bool? = nil
+    var inPeak: Double? = nil
 
     static func parse(_ line: String) -> Metric? {
         if let tag = line.range(of: "METRIC ") {
@@ -48,12 +50,16 @@ final class Spectrum: ObservableObject {
     private(set) var outputDB: Int?
     private(set) var reduction: Int?
     private(set) var noiseFloor: Int?
-    @Published private(set) var timestamp = Date.distantPast
+    // Off while the panel is closed, so a call costs no drawing. History keeps filling.
+    static var visible = false { didSet { let now = visible; drawing.withLock { $0 = now } } }
+    nonisolated static let drawing = OSAllocatedUnfairLock(initialState: false)  // the same flag for reader threads
+    private(set) var timestamp = Date.distantPast
     private(set) var input: [Double] = []
     private(set) var output: [Double] = []
     private var lastReadout = Date.distantPast
 
     func feed(_ metric: Metric, at now: Date = Date()) {
+        if Self.visible { objectWillChange.send() }
         let tick = Int(now.timeIntervalSinceReferenceDate * 20)
         let bins = metric.inBands?.count == 16 && metric.outBands?.count == 16
         let delta = tick - (lastTick ?? tick)
@@ -91,6 +97,7 @@ final class Spectrum: ObservableObject {
     }
 
     func expire() {
+        objectWillChange.send()
         lastTick = nil
         noiseFloor = nil
         columns = Array(repeating: nil, count: Self.width)
@@ -159,7 +166,8 @@ struct Command: Equatable {
     var args: [String]
 
     @MainActor
-    func start(root: String, mergeOutput: Bool = false, onLine: @escaping @MainActor (String) -> Void,
+    func start(root: String, mergeOutput: Bool = false, onMetric: (@MainActor (Metric) -> Void)? = nil,
+               onLine: @escaping @MainActor (String) -> Void,
                onExit: @escaping @MainActor (Int32) -> Void) throws -> Process {
         let process = Process()
         process.executableURL = URL(fileURLWithPath: path)
@@ -172,11 +180,25 @@ struct Command: Equatable {
         DispatchQueue.global(qos: .userInitiated).async {
             let handle = pipe.fileHandleForReading
             var buffer = LineBuffer()
+            var thinner = MetricThinner()
             while true {
                 let data = handle.availableData
                 let batch = buffer.push(data, eof: data.isEmpty)
-                if !batch.isEmpty {
-                    DispatchQueue.main.async { batch.forEach { onLine($0) } }
+                var events: [(line: String, metric: Metric?)] = []
+                for line in batch {
+                    guard onMetric != nil, line.contains("METRIC "), let metric = Metric.parse(line) else {
+                        events.append((line, nil))
+                        continue
+                    }
+                    if let kept = thinner.pass(metric, visible: Spectrum.drawing.withLock { $0 }) { events.append((line, kept)) }
+                }
+                if !events.isEmpty {
+                    let ready = events
+                    DispatchQueue.main.async {
+                        for event in ready {
+                            if let metric = event.metric, let onMetric { onMetric(metric) } else { onLine(event.line) }
+                        }
+                    }
                 }
                 if data.isEmpty { break }
             }
@@ -193,5 +215,33 @@ func stopProcess(_ process: Process?) {
     process.terminate()
     DispatchQueue.global().asyncAfter(deadline: .now() + 0.6) {
         if process.isRunning { kill(process.processIdentifier, SIGKILL) }
+    }
+}
+
+func runCaptured(_ path: String, _ args: [String], root: String,
+                 onLine: (@MainActor (String) -> Void)? = nil) async -> (code: Int32, lastLine: String?) {
+    await withCheckedContinuation { done in
+        DispatchQueue.global(qos: .userInitiated).async {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: path)
+            process.arguments = args
+            process.currentDirectoryURL = URL(fileURLWithPath: root)
+            let pipe = Pipe()
+            process.standardOutput = pipe
+            process.standardError = pipe
+            do { try process.run() } catch { return done.resume(returning: (1, error.localizedDescription)) }
+            // Drain before waiting: a full pipe would block the command forever.
+            var buffer = LineBuffer(), last: String?
+            while true {
+                let data = pipe.fileHandleForReading.availableData
+                let lines = buffer.push(data, eof: data.isEmpty)
+                last = lines.last ?? last
+                if let onLine, !lines.isEmpty { DispatchQueue.main.async { lines.forEach(onLine) } }
+                if data.isEmpty { break }
+            }
+            process.waitUntilExit()
+            let result = (process.terminationStatus, last)
+            DispatchQueue.main.async { done.resume(returning: result) }  // after the last line
+        }
     }
 }

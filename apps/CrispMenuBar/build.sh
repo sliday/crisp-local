@@ -3,11 +3,14 @@
 set -eu
 DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ROOT=$(CDPATH= cd -- "$DIR/../.." && pwd)
-APP="$ROOT/Crisp.app"
+# CRISP_APP_OUT lets the test harness build without touching the app in use.
+APP=${CRISP_APP_OUT:-"$ROOT/Crisp.app"}
 BIN="$APP/Contents/MacOS/Crisp"
 
+COMMIT=$(git -C "$ROOT" describe --always --dirty=+ 2>/dev/null || echo unknown)
+
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$ROOT/extension/icons/crisp-128.png" "$APP/Contents/Resources/Crisp.png"
+cp "$DIR/Icon/Assets.car" "$DIR/Icon/Crisp.icns" "$APP/Contents/Resources/"
 
 echo "Compiling Crisp.app (arm64 SwiftUI + CoreAudio)..."
 mkdir -p /tmp/crisp-swift-cache
@@ -33,6 +36,8 @@ cat > "$APP/Contents/Info.plist" <<EOF
 <dict>
   <key>CFBundleDevelopmentRegion</key><string>en</string>
   <key>CFBundleExecutable</key><string>Crisp</string>
+  <key>CFBundleIconFile</key><string>Crisp</string>
+  <key>CFBundleIconName</key><string>Crisp</string>
   <key>CFBundleIdentifier</key><string>app.crisp-local.menubar</string>
   <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
   <key>CFBundleName</key><string>Crisp Local</string>
@@ -44,6 +49,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>LSUIElement</key><true/>
   <key>NSAppleEventsUsageDescription</key><string>Crisp opens Terminal to install the Crisp Audio Driver when you click Install in Settings.</string>
   <key>NSMicrophoneUsageDescription</key><string>Crisp Local processes your selected physical microphone locally on this Mac to remove background noise for your virtual Crisp Microphone.</string>
+  <key>CrispCommit</key><string>$COMMIT</string>
   <key>CrispRepoRoot</key><string>$ROOT</string>
 </dict>
 </plist>
@@ -52,4 +58,6 @@ EOF
 plutil -lint "$APP/Contents/Info.plist"
 codesign --force --deep --sign - "$APP"
 codesign --verify --strict "$APP"
+# Finder keeps the old icon and version until the bundle date changes.
+touch "$APP"
 echo "Built $APP successfully."

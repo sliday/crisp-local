@@ -48,6 +48,9 @@ struct AudioDeviceInfo: Identifiable, Hashable {
         isPhysical && isAlive && outChannels > 0 && isSupportedOutputRate
     }
 
+    /// A Bluetooth headset sends phone-quality sound while its own microphone is on.
+    var lowQualityMic: Bool { transportBadge == "Bluetooth" && inChannels > 0 && inRate <= 24000 }
+
     var transportBadge: String {
         switch transport {
         case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE:
@@ -80,6 +83,14 @@ struct AudioSnapshot: Equatable {
     let activeOutputAppNames: [String]
     let defaultInputUID: String?
     let defaultOutputUID: String?
+    var directMicApp: String? = nil  // a call app that uses a real microphone instead of Crisp
+
+    /// Virtual devices whose activity means that a call starts or ends.
+    var cables: Set<AudioObjectID> {
+        let uids = [CoreAudioMonitor.crispDriverMicUID, CoreAudioMonitor.crispDriverSpeakerUID, CoreAudioMonitor.crispMicAliasUID,
+                    CoreAudioMonitor.crispSpeakerAliasUID, CoreAudioMonitor.blackHole2chUID, CoreAudioMonitor.blackHole16chUID]
+        return Set(devices.filter { uids.contains($0.uid) }.map(\.id))
+    }
 
     var eligibleMics: [AudioDeviceInfo] { devices.filter(\.isEligibleMic) }
     var eligibleSpeakers: [AudioDeviceInfo] { devices.filter(\.isEligibleSpeaker) }
@@ -160,6 +171,14 @@ final class CoreAudioMonitor {
             .allSatisfy(loaded.contains)
     }
 
+    // Test helpers open the same virtual cables as a call app but are not a call.
+    static func isTestProcess(_ path: String) -> Bool { path.contains("/tools/test-harness/.build/") }
+
+    private static func executablePath(_ pid: pid_t) -> String {
+        var buffer = [CChar](repeating: 0, count: 4096)
+        return proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 ? String(cString: buffer) : ""
+    }
+
     static func snapshot(excludingPIDs: Set<pid_t>) -> AudioSnapshot {
         let sys = AudioObjectID(kAudioObjectSystemObject)
         let defIn: AudioDeviceID = getUInt32(sys, kAudioHardwarePropertyDefaultInputDevice)
@@ -205,8 +224,12 @@ final class CoreAudioMonitor {
         // direction and device, excluding our own bridge even on the raw cables.
         var activeInputApps: [String] = []
         var activeOutputApps: [String] = []
+        var directMicApp: String?
+        let physicalMics = devs.filter(\.isEligibleMic).map(\.id)
         let procIDs = getIDs(sys, kAudioHardwarePropertyProcessObjectList)
         for obj in procIDs {
+            // One question rules out most apps. Each answer is a round trip to coreaudiod.
+            guard getUInt32(obj, kAudioProcessPropertyIsRunning) != 0 else { continue }
             let pid = getPID(obj, kAudioProcessPropertyPID)
             guard pid > 0, pid != getpid(), !excludingPIDs.contains(pid) else { continue }
             func uses(_ input: Bool, devices: [AudioDeviceID]) -> Bool {
@@ -218,7 +241,10 @@ final class CoreAudioMonitor {
             }
             let mic = uses(true, devices: micIDs)
             let speaker = uses(false, devices: speakerIDs)
-            guard mic || speaker else { continue }
+            if !mic, directMicApp == nil, uses(true, devices: physicalMics) {
+                directMicApp = CallApp.name(getString(obj, kAudioProcessPropertyBundleID))
+            }
+            guard mic || speaker, !isTestProcess(executablePath(pid)) else { continue }
             let bundle = getString(obj, kAudioProcessPropertyBundleID)
             let name = bundle.lowercased().contains("google.chrome") ? "Google Chrome" :
                 NSRunningApplication(processIdentifier: pid)?.localizedName ??
@@ -248,7 +274,8 @@ final class CoreAudioMonitor {
             activeInputAppNames: activeInputApps,
             activeOutputAppNames: activeOutputApps,
             defaultInputUID: defInUID,
-            defaultOutputUID: defOutUID
+            defaultOutputUID: defOutUID,
+            directMicApp: directMicApp
         )
     }
 }

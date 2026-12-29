@@ -4,19 +4,20 @@ import AVFoundation
 
 // Core Audio converts the chosen devices to a common mono float format.
 // Enforces 0600 permissions on saved test recordings; pass-through bridge never writes to disk.
-final class AudioCapture {
+class AudioCapture {
     private let queue = DispatchQueue(label: "app.crisp-local.capture", qos: .userInitiated)
     private var input: AudioQueueRef?
     private var output: AudioQueueRef?
     private var free: [AudioQueueBufferRef] = []
     private var samples = [Float]()
     private var frames = 0
+    private var peak = 0.0  // since the last update
     private var started = false
     private let rate = 48000
     private let bytes: UInt32 = 480 * 4
     private var stopped = false
 
-    typealias Update = @MainActor (_ elapsed: Double, _ rms: Double) -> Void
+    typealias Update = @MainActor (_ elapsed: Double, _ rms: Double, _ peak: Double) -> Void
     typealias Failure = @MainActor (String) -> Void
 
     func start(source: String, destination: String? = nil,
@@ -99,12 +100,16 @@ final class AudioCapture {
             samples.append(contentsOf: UnsafeBufferPointer(start: audio, count: takeCount))
         }
         frames += count
+        var top: Float = 0
+        vDSP_maxmgv(audio, 1, &top, vDSP_Length(count))
+        peak = max(peak, Double(top))
         if frames % (rate / 25) < count {
             var rms: Float = 0
             vDSP_rmsqv(audio, 1, &rms, vDSP_Length(count))
             let elapsed = Double(frames) / Double(rate)
-            let value = Double(rms)
-            DispatchQueue.main.async { update(elapsed, value) }
+            let value = Double(rms), highest = peak
+            peak = 0
+            DispatchQueue.main.async { update(elapsed, value, highest) }
         }
     }
 

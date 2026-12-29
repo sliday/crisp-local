@@ -18,17 +18,23 @@ final class Studio: ObservableObject {
     @Published private(set) var level = 0.0
     @Published private(set) var elapsed = 0.0
     @Published private(set) var playing: Track?
+    private(set) var source: String?  // the microphone of the last recording
     private var clip: Clip?
     private var task: Process?
     private var capture: AudioCapture?
     private var take: (folder: URL, root: String, settings: AudioSettings)?
-    private var playback: Process?
+    private var players: [Track: AVAudioPlayer] = [:]
+    private var ending: PlaybackEnd?
     private var timer: Timer?
     private var token = UUID()
     private var began = Date()
     private var deadline = Date()
     private var diagnostics = [String]()
     private var progress = ""
+    private var made: Command?  // produced the processed take
+    private var loudest = 0.0  // of the recording so far
+    private var clipped = 0    // moments at the limit of the microphone
+    private var kept: (clip: Clip, made: Command?, status: String)?  // returns when a second test does not finish
 
     var busy: Bool { phase != .idle && phase != .ready }
 
@@ -36,6 +42,7 @@ final class Studio: ObservableObject {
         guard !busy else { return }
         guard let device else { error = "Connect a microphone to record a test."; return }
         stopPlayback()
+        source = device.name + ", " + Date().formatted(.dateTime.weekday().hour().minute())
         let folder = directory.appendingPathComponent("studio-test", isDirectory: true)
         begin()
         let id = token
@@ -50,10 +57,12 @@ final class Studio: ObservableObject {
             guard granted else { self.cancel("Allow Crisp in System Settings → Privacy & Security → Microphone."); return }
             let recorder = AudioCapture()
             self.capture = recorder
-            recorder.start(source: device.uid) { [weak self] elapsed, rms in
+            recorder.start(source: device.uid) { [weak self] elapsed, rms, peak in
                 guard let self, self.token == id, self.capture != nil else { return }
                 if self.phase == .opening { self.receive("STATE:RECORDING") }
                 self.level = Metric.level(rms)
+                self.loudest = max(self.loudest, rms)
+                if peak >= 0.99 { self.clipped += 1 }
                 if elapsed >= 8 { self.finishEarly() }
             } failure: { [weak self] message in
                 guard let self, self.token == id else { return }
@@ -62,33 +71,80 @@ final class Studio: ObservableObject {
         }
     }
 
-    private func processTake(root: String, settings: AudioSettings, folder: URL, duration: Double) {
-        if !busy { begin() }
-        let original = folder.appendingPathComponent("original.wav").path
-        let processed = folder.appendingPathComponent("processed.wav").path
-        clip = Clip(original: original, processed: processed, durationSec: duration)
-        let engines = Engines(root: root)
+    private func command(_ settings: AudioSettings, _ engines: Engines, original: String, processed: String) -> (Command, loads: Bool) {
         if settings.micAccent && engines.hasAccent {
-            receive("STATE:LOADING_MODEL")
             if settings.mode == .cloneAccent && engines.hasCloneAccent {
                 var args = ["--benchmark", "--input", original, "--output", processed]
                 if !settings.target.isEmpty { args += ["--ref", settings.target] }
                 let vref = (!settings.voice.isEmpty && FileManager.default.isReadableFile(atPath: settings.voice))
                     ? settings.voice : original
                 args += ["--voice-ref", vref]
-                launch(Command(path: root + "/audio/live-accent/crisp-clone-accent", args: args), root: root)
-                return
+                return (Command(path: engines.root + "/audio/live-accent/crisp-clone-accent", args: args), true)
             }
             let args = settings.accentArguments + ["--benchmark", "--input", original, "--output", processed]
-            launch(Command(path: root + "/audio/live-accent/crisp-accent", args: args), root: root)
-            return
+            return (Command(path: engines.root + "/audio/live-accent/crisp-accent", args: args), true)
         }
-        receive("STATE:PROCESSING")
         var args = ["--benchmark", "--atten-lim", String(Int(settings.micMix.strength)),
                     "--input", original, "--output", processed]
         if !settings.micMix.focus { args.append("--no-focus") }
         args.append(settings.micMix.agc ? "--agc" : "--no-agc")
-        launch(Command(path: engines.df.path, args: args), root: root)
+        return (Command(path: engines.df.path, args: args), false)
+    }
+
+    /// One bump on the desk is not a loud voice.
+    static func recording(_ elapsed: Double, _ loudest: Double, _ clipped: Int = 0) -> String {
+        String(format: clipped >= 3 ? "Too loud · %.1fs / 8s" : elapsed >= 3 && loudest < NoiseDrop.faintLevel ? "Speak louder · %.1fs / 8s" : "Recording %.1fs / 8s", min(8, elapsed))
+    }
+
+    /// Shows the last test again after a restart of Crisp, for one day.
+    func restore(_ directory: URL, now: Date = Date()) {
+        guard phase == .idle, clip == nil else { return }
+        let files = ["original.wav", "processed.wav"].map { directory.appendingPathComponent("studio-test/" + $0) }
+        let dates = files.compactMap { (try? FileManager.default.attributesOfItem(atPath: $0.path))?[.modificationDate] as? Date }
+        // An older processed take belongs to an earlier recording.
+        guard dates.count == 2, dates[1] >= dates[0], now.timeIntervalSince(dates[1]) < 86_400, let sound = try? AVAudioFile(forReading: files[0]),
+              (try? AVAudioFile(forReading: files[1])) != nil else { return }
+        clip = Clip(original: files[0].path, processed: files[1].path, durationSec: Double(sound.length) / sound.processingFormat.sampleRate)
+        phase = .ready
+        status = "Last test: " + CallLabel.day(dates[1])
+    }
+
+    /// True when the settings now would give another processed take.
+    func changed(_ settings: AudioSettings, _ engines: Engines) -> Bool {
+        guard phase == .ready, let clip else { return false }
+        guard let made else { return true }  // a test from before a restart: its settings are not known
+        return command(settings, engines, original: clip.original, processed: clip.processed).0 != made
+    }
+
+    /// Processes the last recording again. The microphone stays closed.
+    func retest(root: String, settings: AudioSettings) {
+        guard phase == .ready, let clip else { return }
+        stopPlayback()
+        let last = (clip, made, status)
+        begin()
+        kept = last
+        processTake(root: root, settings: settings, folder: clip.urls[0].deletingLastPathComponent(), duration: clip.durationSec)
+    }
+
+    func processTake(root: String, settings: AudioSettings, folder: URL, duration: Double) {
+        if !busy { begin() }
+        let original = folder.appendingPathComponent("original.wav").path
+        let processed = folder.appendingPathComponent("processed.wav").path
+        clip = Clip(original: original, processed: processed, durationSec: duration)
+        let next = command(settings, Engines(root: root), original: original, processed: processed)
+        receive(next.loads ? "STATE:LOADING_MODEL" : "STATE:PROCESSING")
+        made = next.0
+        // The engine writes beside the finished take, so a stopped test cannot damage it.
+        launch(Command(path: next.0.path, args: next.0.args.map { $0 == processed ? Self.draft(processed) : $0 }), root: root)
+    }
+
+    private static func draft(_ path: String) -> String { path.replacingOccurrences(of: "processed.wav", with: ".processed-new.wav") }
+
+    private static func samples(_ url: URL) -> [Float] {
+        guard let file = try? AVAudioFile(forReading: url),
+              let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)),
+              (try? file.read(into: buffer)) != nil, let data = buffer.floatChannelData?[0] else { return [] }
+        return Array(UnsafeBufferPointer(start: data, count: Int(buffer.frameLength)))
     }
 
     private func begin() {
@@ -96,10 +152,13 @@ final class Studio: ObservableObject {
         status = "Opening microphone…"
         error = nil
         clip = nil
+        kept = nil
         diagnostics = []
         progress = ""
         elapsed = 0
         level = 0
+        loudest = 0
+        clipped = 0
         token = UUID()
         began = Date()
         deadline = began.addingTimeInterval(20)
@@ -132,7 +191,7 @@ final class Studio: ObservableObject {
         elapsed = -began.timeIntervalSinceNow
         switch phase {
         case .recording:
-            status = String(format: "Recording %.1fs / 8s", min(8, elapsed))
+            status = Self.recording(elapsed, loudest, clipped)
             level *= 0.87
         case .loading, .processing:
             let label = progress.isEmpty ? (phase == .loading ? "Loading model" : "Processing") : progress
@@ -177,13 +236,25 @@ final class Studio: ObservableObject {
         task = nil
         timer?.invalidate()
         timer = nil
-        guard code == 0, let clip, clip.urls.allSatisfy({ FileManager.default.isReadableFile(atPath: $0.path) }) else {
+        let fm = FileManager.default
+        if code == 0, let clip, fm.fileExists(atPath: Self.draft(clip.processed)) {
+            _ = try? fm.replaceItemAt(URL(fileURLWithPath: clip.processed), withItemAt: URL(fileURLWithPath: Self.draft(clip.processed)))
+        }
+        guard code == 0, let clip, !fm.fileExists(atPath: Self.draft(clip.processed)), clip.urls.allSatisfy({ FileManager.default.isReadableFile(atPath: $0.path) }) else {
             cancel((code == 0 ? "Missing test recording." : "Processor exited (\(code)).") + details)
             return
         }
         try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: clip.processed)
         phase = .ready
-        status = String(format: "%.1fs · Compare both takes", clip.durationSec)
+        kept = nil
+        let takes = clip.urls.map(Self.samples)
+        let loads = made?.path.contains("/live-accent/") == true
+        let strength = made.flatMap { m in m.args.firstIndex(of: "--atten-lim").flatMap { Double(m.args[$0 + 1]) } }
+        let removed = loads ? nil : NoiseDrop.decibels(takes[0], takes[1], rate: 48000)
+        status = !takes[0].contains { abs($0) > 1e-6 } ? "Silent recording. Mic muted?"
+            : NoiseDrop.faint(takes[0], rate: 48000) ? "Very quiet voice. Speak closer to the mic"
+            : NoiseDrop.loud(takes[0], rate: 48000) ? "Too loud at times. Lower the mic level"
+            : String(format: "%.1fs · ", clip.durationSec) + (removed.map { "−\($0) dB noise" } ?? "Compare both takes") + (strength.flatMap(Strength.note).map { " · " + $0 } ?? "")
     }
 
     func finishEarly() {
@@ -217,42 +288,71 @@ final class Studio: ObservableObject {
             else { stopProcess(task) }
         }
         task = nil
-        phase = .idle
+        if let clip { try? FileManager.default.removeItem(atPath: Self.draft(clip.processed)) }
         level = 0
-        status = reason == nil ? "Cancelled" : "Test failed"
+        if let kept {
+            (clip, made, status) = kept
+            phase = .ready
+        } else {
+            phase = .idle
+            status = reason == nil ? "Cancelled" : "Test failed"
+        }
+        kept = nil
         error = reason
     }
 
-    func play(_ track: Track) {
+    /// Plays a take through the chosen speaker. While the other take plays, it switches at the same moment.
+    func play(_ track: Track, on speaker: String?) {
         if playing == track { stopPlayback(); return }
-        stopPlayback()
         guard let clip else { return }
         error = nil
-        let player = Process()
-        player.executableURL = URL(fileURLWithPath: "/usr/bin/afplay")
-        player.arguments = [track == .original ? clip.original : clip.processed]
-        player.terminationHandler = { [weak self] finished in
-            Task { @MainActor in
-                guard let self, self.playback === finished else { return }
-                self.playback = nil
-                self.playing = nil
-                if finished.terminationStatus != 0 { self.error = "Couldn’t play \(track.rawValue)." }
-            }
-        }
+        let last = playing.flatMap { players[$0] }
         do {
-            try player.run()
-            playback = player
+            let player = try AVAudioPlayer(contentsOf: clip.urls[track == .original ? 0 : 1])
+            player.currentDevice = speaker
+            let end = PlaybackEnd { [weak self] in self?.stopPlayback() }
+            player.delegate = end
+            if let last { player.currentTime = min(last.currentTime, max(0, player.duration - 0.1)) }
+            last?.delegate = nil
+            guard player.play() else { throw CocoaError(.fileReadCorruptFile) }
+            last?.stop()
+            players = [track: player]
+            ending = end
             playing = track
-        } catch { self.error = error.localizedDescription }
+        } catch {
+            stopPlayback()
+            self.error = "Couldn’t play \(track.rawValue)."
+        }
     }
 
     func stopPlayback() {
-        stopProcess(playback)
-        playback = nil
-        playing = nil
+        players.values.forEach { $0.delegate = nil; $0.stop() }
+        players = [:]
+        ending = nil
+        if playing != nil { playing = nil }
+    }
+
+    func discard() {
+        guard phase == .ready, let clip else { return }
+        stopPlayback()
+        do {
+            for url in clip.urls { try FileManager.default.removeItem(at: url) }
+            self.clip = nil
+            phase = .idle
+            status = "Compare your voice before and after."
+        } catch { self.error = error.localizedDescription }
     }
 
     func reveal() {
         if let clip { NSWorkspace.shared.activateFileViewerSelecting(clip.urls) }
+    }
+}
+
+private final class PlaybackEnd: NSObject, AVAudioPlayerDelegate {
+    private let done: @MainActor () -> Void
+    init(_ done: @escaping @MainActor () -> Void) { self.done = done }
+    func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        let done = done
+        DispatchQueue.main.async { done() }
     }
 }

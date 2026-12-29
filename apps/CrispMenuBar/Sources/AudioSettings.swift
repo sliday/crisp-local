@@ -31,7 +31,7 @@ enum AccentMode: String, CaseIterable, Codable {
 
     var label: String {
         switch self {
-        case .cloneAccent: return "Cloned Voice + Accent (Parakeet Core ML + Kokoro)"
+        case .cloneAccent: return "Cloned Voice + Accent (1–2 s after each pause)"
         case .fast: return "Fast Streaming (Seed-VC v1 · ~370 ms)"
         case .v2Accent: return "v2 Accent (Seed-VC v2 · ~635 ms)"
         case .clarity: return "Clarity (Whisper + BigVGAN · ~670 ms)"
@@ -43,6 +43,10 @@ struct Mix: Codable, Equatable {
     var strength = 100.0
     var focus = true
     var agc = true
+
+    func summary(_ side: Side) -> String {
+        [Strength.label(strength), side == .mic && !focus ? "no Voice Focus" : nil, agc ? nil : "no Auto Volume"].compactMap { $0 }.joined(separator: ", ")
+    }
 }
 
 struct AudioSettings: Codable, Equatable {
@@ -53,6 +57,10 @@ struct AudioSettings: Codable, Equatable {
     var attenuation = 100.0
     private var inputMix: Mix?
     private var outputMix: Mix?
+    private var mixes: [String: Mix]?  // noise settings by microphone
+    private var mixOwner: String?      // the microphone that micMix belongs to
+    private var outputMixes: [String: Mix]?  // the same two for speakers and headphones
+    private var outputOwner: String?
 
     var micMix: Mix {
         get { inputMix ?? Mix(strength: attenuation, focus: focus, agc: agc) }
@@ -61,6 +69,75 @@ struct AudioSettings: Codable, Equatable {
     var speakerMix: Mix {
         get { outputMix ?? Mix(strength: attenuation, focus: false, agc: agc) }
         set { outputMix = newValue }
+    }
+
+    /// Call when another microphone comes into use: stores the settings of the last one and restores those of this one.
+    mutating func adopt(mic uid: String) {
+        guard uid != mixOwner else { return }
+        if let mixOwner { mixes = (mixes ?? [:]).merging([mixOwner: micMix]) { $1 } }
+        if let saved = mixes?[uid] { micMix = saved }
+        mixOwner = uid
+    }
+    mutating func adopt(speaker uid: String) {
+        guard uid != outputOwner else { return }
+        if let outputOwner { outputMixes = (outputMixes ?? [:]).merging([outputOwner: speakerMix]) { $1 } }
+        if let saved = outputMixes?[uid] { speakerMix = saved }
+        outputOwner = uid
+    }
+
+    /// Noise settings of the devices that are not in use now, by device.
+    func others(_ side: Side) -> [String: Mix] {
+        (side == .mic ? mixes : outputMixes)?.filter { $0.key != (side == .mic ? mixOwner : outputOwner) } ?? [:]
+    }
+    mutating func forget(_ side: Side, _ uid: String) {
+        if side == .mic { mixes?[uid] = nil } else { outputMixes?[uid] = nil }
+    }
+    /// Puts forgotten settings back, unless the device has new ones.
+    mutating func recall(_ side: Side, _ uid: String, _ mix: Mix) {
+        guard uid != (side == .mic ? mixOwner : outputOwner), others(side)[uid] == nil else { return }
+        if side == .mic { mixes = (mixes ?? [:]).merging([uid: mix]) { old, _ in old } } else { outputMixes = (outputMixes ?? [:]).merging([uid: mix]) { old, _ in old } }
+    }
+
+    /// Devices that keep their own noise settings in this file.
+    var tuned: [String] { Set((mixes ?? [:]).keys).union((outputMixes ?? [:]).keys).union([mixOwner, outputOwner].compactMap { $0 }).sorted() }
+
+    func exported() throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        var shown = self  // "~" instead of a home folder with the account name
+        for key in Self.files { shown[keyPath: key] = (shown[keyPath: key] as NSString).abbreviatingWithTildeInPath }
+        return try encoder.encode(shown)
+    }
+    private static let files = [\Self.target, \Self.voice, \Self.lora]
+
+    /// Settings from a file. The device choice of this Mac stays, and voice files that are not here are dropped.
+    func importing(_ data: Data) throws -> Self {
+        var next = try JSONDecoder().decode(Self.self, from: data)
+        next.micUID = micUID
+        next.speakerUID = speakerUID
+        next.mixOwner = mixOwner
+        next.outputOwner = outputOwner
+        next.micMix.strength = min(100, max(20, next.micMix.strength))
+        next.speakerMix.strength = min(100, max(20, next.speakerMix.strength))
+        next.preservation = min(1, max(0, next.preservation))
+        for key in Self.files {
+            let path = (next[keyPath: key] as NSString).expandingTildeInPath
+            next[keyPath: key] = FileManager.default.isReadableFile(atPath: path) ? path : ""
+        }
+        return next
+    }
+
+    /// The settings that differ, with their names in the window. The devices do not count.
+    func changes(from old: Self) -> [String] {
+        [("Microphone switch", micEnabled != old.micEnabled), ("Speaker switch", speakerEnabled != old.speakerEnabled),
+         ("Auto-detect", autoDetect != old.autoDetect),
+         ("Microphone Noise Reduction", micMix.strength != old.micMix.strength), ("Voice Focus", micMix.focus != old.micMix.focus),
+         ("Microphone Auto Volume", micMix.agc != old.micMix.agc),
+         ("Speaker Noise Reduction", speakerMix.strength != old.speakerMix.strength), ("Speaker Auto Volume", speakerMix.agc != old.speakerMix.agc),
+         ("Microphone engine", backend != old.backend), ("Microphone accent", micAccent != old.micAccent),
+         ("Speaker accent", speakerAccent != old.speakerAccent), ("Accent mode", mode != old.mode), ("Accent reference", target != old.target),
+         ("Cloned voice", voice != old.voice), ("LoRA adapter", lora != old.lora), ("Voice Preservation", preservation != old.preservation)]
+            .compactMap { $0.1 ? $0.0 : nil }
     }
 
     func mix(_ side: Side) -> Mix {
@@ -81,6 +158,14 @@ struct AudioSettings: Codable, Equatable {
     func accent(_ side: Side) -> Bool { side == .mic ? micAccent : speakerAccent }
     func uid(_ side: Side) -> String { side == .mic ? micUID : speakerUID }
 
+    func device(_ side: Side, in snapshot: AudioSnapshot) -> AudioDeviceInfo? {
+        let devices = side == .mic ? snapshot.eligibleMics : snapshot.eligibleSpeakers
+        let uid = uid(side)
+        if uid != "auto" { return devices.first { $0.uid == uid } }
+        if let device = devices.first(where: { side == .mic ? $0.isDefaultInput : $0.isDefaultOutput }) { return device }
+        return devices.first { $0.transportBadge == "Built-in" } ?? devices.first
+    }
+
     var accentArguments: [String] {
         var args = ["--preset", mode.rawValue, "--voice-preserve", String(format: "%.2f", preservation)]
         if !target.isEmpty { args += ["--ref", target] }
@@ -98,6 +183,16 @@ struct AudioSettings: Codable, Equatable {
             args.append("--preserve-caller-voice")
         }
         return args
+    }
+
+    /// Names of the chosen devices, also while they are unplugged.
+    static func names(_ file: URL) -> [String: String] {
+        let dict = (try? Data(contentsOf: file)).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] } ?? [:]
+        var names = [String: String]()
+        for case let device as [String: Any] in [dict["mic"], dict["speaker"]] {
+            if let uid = device["uid"] as? String, let name = device["name"] as? String { names[uid] = name }
+        }
+        return names
     }
 
     static func load(_ file: URL, root: String) -> Self {
@@ -208,6 +303,15 @@ struct Pipeline: Equatable {
     let accent: Bool
     let device: String
     let virtualUID: String
+
+    /// The engine in plain words, from its program.
+    var engine: String {
+        let path = command.path
+        if path.contains("/live-accent/") { return "the accent engine" }
+        if path.hasSuffix("/live-mic") { return "Werman" }
+        if path.hasSuffix("/crisp-bvc") { return "Personal-Voice BVC" }
+        return path.hasSuffix("/live-speaker") ? "RNNoise" : "DeepFilterNet3"
+    }
 }
 
 struct Engines {

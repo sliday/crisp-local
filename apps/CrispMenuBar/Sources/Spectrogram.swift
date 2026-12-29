@@ -9,7 +9,7 @@ enum CrispStyle {
     static let button = Color(red: 0.03, green: 0.49, blue: 0.29)
     static let mint = Color(red: 0.61, green: 0.97, blue: 0.80)
     static let forest = Color(red: 0.046, green: 0.129, blue: 0.104)
-    static let icon = Bundle.main.url(forResource: "Crisp", withExtension: "png").flatMap(NSImage.init(contentsOf:))
+    static let icon = NSImage(named: NSImage.applicationIconName)
 }
 
 struct Spectrogram: View {
@@ -24,14 +24,15 @@ struct Spectrogram: View {
             Rectangle().fill(.white.opacity(0.08)).frame(height: 0.5)
             row("OUT", input: false)
         }
+        .opacity(active ? (bypass ? 0.65 : 1.0) : 0.45)
         .background(CrispStyle.forest, in: RoundedRectangle(cornerRadius: 8))
         .clipShape(RoundedRectangle(cornerRadius: 8))
-        .opacity(active ? (bypass ? 0.65 : 1.0) : 0.45)
         .help("Live input vs output audio spectrum (last 4 seconds)")
     }
 
     private func row(_ title: String, input: Bool) -> some View {
         let image = meter.raster(input: input)
+        let still = reduceMotion || ProcessInfo.processInfo.isLowPowerModeEnabled
         return HStack(spacing: 0) {
             Text(title)
                 .font(.system(size: 9, weight: .semibold, design: .monospaced))
@@ -40,7 +41,7 @@ struct Spectrogram: View {
             ZStack {
                 if let image {
                     let tick = floor(meter.timestamp.timeIntervalSinceReferenceDate * 20)
-                    TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !active || reduceMotion)) { time in
+                    TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !active || still)) { time in
                         let step = min(1, max(0, time.date.timeIntervalSinceReferenceDate * 20 - tick))
                         GeometryReader { proxy in
                             let width = proxy.size.width / CGFloat(image.width - 1)
@@ -48,7 +49,7 @@ struct Spectrogram: View {
                                 .resizable()
                                 .interpolation(.high)
                                 .frame(width: proxy.size.width + width, height: proxy.size.height)
-                                .offset(x: -width * (reduceMotion ? 1 : step))
+                                .offset(x: -width * (still ? 1 : step))
                         }
                         .clipped()
                     }
@@ -60,6 +61,7 @@ struct Spectrogram: View {
         }
         .frame(height: 22)
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel(input ? "Input spectrum" : "Output spectrum")
+        .accessibilityLabel(input ? "Input level" : "Output level")
+        .accessibilityValue((input ? meter.inputDB : meter.outputDB).map { "\($0) decibels" } ?? "no sound")
     }
 }
