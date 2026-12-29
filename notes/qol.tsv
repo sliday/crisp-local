@@ -1,0 +1,432 @@
+id	status	reach	impact	confidence	effort	area	idea
+1	done	10	3	0.9	0.5	Calls	Ask before Quit cuts the sound of a running call
+2	done	10	3	0.8	0.5	Calls	Keep App Nap away from call detection, so a call starts with sound
+3	done	9	2	0.95	0.5	Performance	Draw no spectrum while the panel is closed
+4	done	10	2	0.9	0.5	Clarity	Menu bar icon shows waiting, cleaning, pass-through or problem
+5	done	8	2	1	0.5	Setup	Launch at login shows when it opens another copy, and one click repairs it
+6	done	7	3	0.8	0.5	Setup	Warn when two copies of Crisp are open, with a button to quit the other
+7	done	8	2	0.8	0.5	Calls	Say when the microphone sends exact silence (muted or no permission)
+8	done	8	2	0.8	0.5	Calls	Say when a call app uses your microphone without Crisp
+9	done	9	1	1	0.4	Performance	Read a recording's status file only when it changed
+10	done	6	2	0.9	0.4	Setup	Show microphone permission in Settings, with a button to fix it
+11	done	8	1	1	0.3	Clarity	Quiet messages leave by themselves; errors stay
+12	done	8	1	0.9	0.3	Clarity	Show how long the call has been cleaned
+13	done	8	1	1	0.3	Controls	Cmd-1 and Cmd-2 switch microphone and speaker cleaning
+14	done	7	1	1	0.2	Clarity	Device menus show Bluetooth, USB or Built-in
+15	done	6	1	1	0.2	Controls	Esc and Cmd-W close Settings
+16	done	5	1	1	0.1	Controls	Settings window remembers its position
+17	done	6	1	0.9	0.2	Controls	Reset to Recommended for noise settings
+18	done	5	2	0.9	0.4	Support	Copy Diagnostics button and version in Settings
+19	done	6	2	0.9	0.5	Setup	bin/install-app: build, verify, swap and restart; refuses during a call
+20	done	4	1	1	0.1	Recordings	Recordings folder button explains itself before the first recording
+21	done	9	3	0.7	0.6	Calls	React to device changes through CoreAudio events instead of the 0.75 s poll
+22	done	8	2	0.8	0.2	Calls	Restart sound faster after AirPods reconnect
+23	decide	7	3	0.8	1	Calls	Use the automatic device while a chosen device is unplugged (privacy choice: may open another mic)
+24	done	8	2	0.7	0.2	Clarity	Mark which card has the problem when the menu icon shows one
+25	next	7	2	0.7	1.5	Setup	First-run checklist: driver, permission, select Crisp in the call app
+26	next	10	2	0.8	3	Setup	Put engines and models inside the app, so it works without the external drive (measured: 23 MB without the 14 GB accent models)
+27	done	8	2	0.6	0.3	Setup	Tell the user when the project drive is not connected
+28	done	6	1	0.8	0.7	Calls	Notification when noise cleaning stops in a call (off until you turn it on)
+29	done	7	1	0.8	0.4	Clarity	Say "Reconnecting" instead of an error during a quick restart
+30	dropped	7	1	0.9	0.5	Controls	Option-click the menu bar icon to pass all sound through (one switch in the panel covers it)
+31	done	6	1	0.9	0.4	Controls	One switch for both sides
+32	done	6	1	0.4	0.4	Clarity	Tooltip on the menu bar icon with the current state
+33	done	5	2	0.7	0.6	Controls	Global shortcut for pass-through
+34	dropped	7	1	0.7	0.5	Clarity	Level meter beside the device name before a call (would open the microphone outside a call; the preview button does it on request)
+35	done	6	1	0.8	0.5	Clarity	Steady readout of removed noise, averaged over the call
+36	done	5	1	0.9	0.4	Clarity	Summary after a call: length and noise removed
+37	done	6	1	0.8	0.5	Calls	Remember noise settings for each microphone
+38	done	5	2	0.6	0.7	Calls	Warn when AirPods run in low-quality headset mode, suggest the MacBook mic
+39	done	5	1	0.8	0.2	Clarity	Plain words for engine errors, raw text behind Details
+40	done	5	1	0.9	0.3	Support	Copy button on error text
+41	done	5	1	0.9	0.2	Support	Keep the last 200 engine lines for diagnostics
+42	done	6	1	0.7	0.2	Performance	Slow the idle poll on battery once device events exist
+43	done	5	1	0.8	0.4	Performance	Decode telemetry off the main thread
+44	done	5	1	0.8	0.4	Performance	Send telemetry at 5 Hz while the panel is closed
+45	dropped	6	1	0.8	0.5	Performance	Shorter wait at the start of the first call, after a measurement of what takes the time (measured: the engine loads in 0.13 s, nothing to win)
+46	dropped	4	1	0.9	0.3	Performance	Cache the app-path check for each process (runs only for apps on a Crisp cable)
+47	dropped	4	1	0.9	0.3	Performance	Check the driver folder only at start and after a device change (now off the main thread, no gain left)
+48	dropped	6	1	0.6	0.5	Calls	Fade in when cleaning starts (already in the engine)
+49	done	5	1	0.7	0.5	Calls	Keep pass-through sound while an engine restarts
+50	dropped	4	2	0.6	0.6	Calls	Stop cleanly when the lid closes during a call and resume on open (already there: Crisp stops at sleep and starts again at wake)
+51	done	5	1	0.8	0.5	Test Mic	Switch between Original and Processed without restarting playback
+52	done	5	1	0.8	0.4	Test Mic	Keys ⌘O and ⌘P play the takes (Space would block keyboard use of the switches)
+53	dropped	4	1	0.9	0.3	Test Mic	Show recording time left (already there)
+54	done	4	1	0.8	0.3	Test Mic	Say when the test recording was silent
+55	done	4	1	0.8	0.4	Test Mic	Retest last clip with new settings, no new recording
+56	done	4	1	0.7	0.4	Test Mic	Show noise removed in the last test
+57	done	3	0.5	0.6	0.2	Test Mic	Return key starts a test
+58	done	3	1	0.8	0.3	Test Mic	Play tests through the chosen speaker, not the system default
+59	done	5	1	0.8	0.5	Recordings	Show the last recording and its state in the panel
+60	done	4	1	0.8	0.4	Recordings	Progress count during sync
+61	done	4	1	0.8	0.4	Recordings	Open the newest review directly
+62	done	4	1	0.8	0.4	Recordings	Show space used by recordings
+63	next	3	2	0.6	0.7	Recordings	Suggest old recordings to delete, never delete alone
+64	dropped	3	1	0.8	0.4	Recordings	Copy transcript button in the review page (already there: Copy Markdown)
+65	done	3	1	0.8	0.4	Recordings	Remember playback position in the review page
+66	done	3	1	0.8	0.3	Recordings	Keyboard control in the review page (J, K, L)
+67	next	4	1	0.7	0.5	Recordings	Badge when a review is ready
+68	next	3	1	0.7	0.4	Recordings	Name a recording from its calendar title, locally
+69	done	5	1	0.8	0.5	Access	VoiceOver announces state changes
+70	done	4	1	0.9	0.3	Access	Spectrum has a spoken level value
+71	done	4	1	0.9	0.3	Access	Respect Increase Contrast in cards
+72	done	4	1	0.9	0.3	Access	Respect Reduce Transparency
+73	next	3	1	0.4	0.3	Access	Keyboard focus order through the panel
+74	next	3	1	0.8	0.4	Access	Larger text sizes in the panel
+75	done	4	1	0.8	0.1	Design	Same new icon in the browser extension
+76	done	3	0.5	0.9	0.2	Design	Soft fade between card states
+77	done	3	0.5	0.9	0.2	Design	Steadier spectrum colours in light mode
+78	dropped	3	0.5	0.8	0.2	Design	Hide the spectrum until a call starts (the panel would jump in height)
+79	done	4	1	0.7	0.4	Design	Shorter technical text in Settings, details behind an info button
+80	done	3	1	0.8	0.3	Design	Label the strength slider Light, Balanced, Full
+81	done	4	1	0.8	0.3	Settings	Open Settings on the tab used last
+82	done	3	1	0.8	0.3	Settings	Hide BlackHole names when all is connected
+83	done	3	1	0.9	0.3	Settings	Export and import settings
+84	done	3	1	0.8	0.3	Settings	Explain Werman and DeepFilterNet3 in one line each
+85	done	3	1	0.8	0.3	Settings	Show expected delay for each accent mode
+86	done	3	1	0.7	0.4	Settings	Hear an accent reference or voice sample before you choose it
+87	done	4	1	0.8	0.4	Support	bin/crisp doctor lists the installed app and its version
+88	done	4	1	0.8	0.3	Support	Build number from the Git commit
+89	dropped	3	1	0.9	0.3	Support	Open log folder button (Crisp keeps no logs on disk; Copy Diagnostics has the messages)
+90	done	3	2	0.6	0.2	Support	Rollback command for the last installed app
+91	done	3	1	0.9	0.2	Support	crisp-test prints the slowest checks
+92	done	3	1	0.8	0.3	Support	crisp-test reuses builds when no source changed
+93	next	3	2	0.7	0.8	Support	UI snapshot check in the harness
+94	dropped	4	2	0.6	1	Support	Live test of the Werman path with a test cable (Werman refuses virtual microphones by design)
+95	done	3	1	0.7	0.4	Privacy	Show a line: all audio stays on this Mac
+96	done	3	1	0.8	0.3	Privacy	Delete the test recording on request
+97	done	3	1	0.7	0.4	Privacy	List what the app stores and where
+98	next	3	1	0.6	0.5	Calls	Lower the speaker cleaning when music is shared in a call
+99	next	2	1	0.7	0.5	Calls	Shortcuts app actions for on, off and pass-through
+100	next	2	1	0.6	0.5	Calls	Turn on a Focus mode during a call
+102	done	9	3	0.9	0.4	Setup	Find the engines again when the drive mounts after login
+101	done	10	3	0.95	0.6	Performance	Check devices in the background with a third of the queries, so a busy Mac never freezes the panel
+103	done	5	1	0.7	0.4	Calls	Show the input level warning when speech clips
+104	done	4	1	0.7	0.4	Calls	Remember the call app and skip the hint for apps you exclude
+105	next	5	2	0.5	0.8	Calls	Detect echo when the speaker plays on open MacBook speakers
+106	dropped	4	1	0.7	0.4	Calls	Tell when both sides of the call use different sample rates (the engines convert sample rates themselves)
+107	next	4	1	0.6	0.5	Calls	Match the speaker volume keys to Crisp Speaker
+108	next	4	1	0.6	0.5	Calls	Keep the engine warm for one minute after a call for quick rejoins
+109	next	3	2	0.5	0.8	Calls	Lighter noise model when the Mac is hot or in Low Power Mode
+110	done	6	3	1	0.5	Performance	Real-time scheduling for the noise engine, so a busy Mac does not make speech jump (measured: 20 drops before, 0 after)
+111	done	5	1	0.7	0.5	Performance	Report dropouts per call in diagnostics
+112	dropped	3	1	0.8	0.3	Performance	Budget test: device check stays under a set number of queries (the idle CPU limit in the harness covers it)
+113	dropped	3	1	0.7	0.4	Performance	Read recorder settings only when the file changes (idle CPU is 0.2 %, no gain)
+114	next	4	1	0.6	0.5	Clarity	Small dot in the menu bar icon while the Meet recorder runs
+115	done	4	1	0.7	0.4	Clarity	Explain what pass-through means at first use
+116	done	4	0.5	0.8	0.2	Clarity	Shorter name for long device names in the card
+117	done	3	1	0.7	0.4	Clarity	Show which engine cleans the sound now
+118	done	3	0.5	0.9	0.2	Clarity	Same wording for on, off and pass-through everywhere
+119	next	3	1	0.7	0.4	Controls	Mute button for Crisp Microphone in the panel
+120	next	3	1	0.7	0.4	Controls	Scroll on a card to change noise strength
+121	next	3	1	0.6	0.4	Controls	Right-click menu on the icon: Settings, Pass through, Quit
+122	next	2	1	0.8	0.3	Controls	Hold a key to hear unprocessed sound for a moment
+123	dropped	4	1	0.7	0.5	Setup	Check that Meet or Zoom has Crisp Microphone selected (the "bypasses Crisp" hint already does)
+124	dropped	3	1	0.8	0.3	Setup	Offer to move Crisp to Applications when it runs from elsewhere (bin/install-app does this)
+125	done	3	1	0.8	0.3	Setup	Say when the installed app is older than the project
+126	done	3	1	0.7	0.4	Setup	Remove a login item that points to a deleted app
+127	next	2	2	0.6	0.6	Setup	Uninstall command that removes the app, login item and cables
+128	next	3	1	0.7	0.4	Test Mic	Keep the last three tests for comparison
+129	next	3	1	0.7	0.4	Test Mic	Draw both takes as small waveforms
+130	next	3	1	0.6	0.4	Test Mic	Add sample noise to a test, to hear the cleaning in a quiet room
+131	done	3	1	0.8	0.4	Recordings	Search all transcripts from bin/crisp
+132	dropped	3	1	0.7	0.4	Recordings	Export a review as Markdown to a chosen folder (the review page already exports .md)
+133	next	3	1	0.7	0.4	Recordings	Retry button for a failed review
+134	done	2	1	0.8	0.3	Recordings	bin/crisp list shows date and length
+135	next	3	1	0.7	0.4	Support	Weekly check that runs crisp-test --quick when idle
+136	done	3	1	0.7	0.4	Support	Test that a drive mounted after login makes Crisp ready
+137	done	3	1	0.8	0.3	Support	Keep only the five newest rollback copies
+138	done	2	1	0.8	0.3	Support	crisp-test --failed repeats only the failed checks
+139	next	3	1	0.7	0.4	Access	Clear focus ring on the panel buttons
+140	dropped	3	1	0.7	0.4	Access	State by shape as well as colour in every card (a slash icon would look like mute)
+141	dropped	3	1	0.7	0.4	Privacy	Show which app hears Crisp Microphone now (the card already says Active and the name of the app)
+142	dropped	2	1	0.7	0.4	Privacy	Clear old engine messages when Crisp quits, and say so (messages live only in memory)
+143	done	4	3	1	0.5	Privacy	Accent stops when its microphone or output is unplugged, so a call never hears the default microphone instead
+144	done	2	3	0.8	0.6	Privacy	Same device guard in the backup Python noise engine (the app does not use it)
+145	done	4	2	0.6	0.5	Performance	Real-time scheduling for the Werman microphone engine (measured under full load: slowest block 29-56 ms to 1 ms)
+146	dropped	3	1	0.7	0.4	Performance	Start audio input only after the noise model is warm, so a call starts without a backlog (the engine already warms up first)
+147	dropped	3	1	0.7	0.4	Clarity	Small note when a device was unplugged and Crisp stopped for it (the card already says Disconnected)
+148	done	5	1	0.8	0.4	Calls	Show the noise removed on both sides as one number in the menu bar help text
+149	dropped	4	1	0.7	0.4	Calls	Say in plain words when a caller, not you, is too quiet (Auto Volume already raises quiet callers)
+150	dropped	4	1	0.6	0.4	Calls	Warn before a call when the chosen microphone sends only silence in Test Mic (Test Mic already says Silent recording)
+151	done	3	1	0.8	0.3	Calls	List the last five calls with length and noise removed, on this Mac only
+152	next	4	1	0.6	0.5	Calls	Lower Auto Volume by itself when the microphone clips
+153	done	3	1	0.7	0.4	Calls	Keep separate speaker settings for each output device
+154	done	4	1	0.7	0.4	Performance	Pause the spectrum drawing in Low Power Mode
+155	done	4	1	0.7	0.5	Performance	Measure app CPU during a call in the harness, with a limit
+156	next	3	1	0.8	0.4	Performance	Stop engine reports at the source when nobody looks, not only in the app
+157	done	3	1	0.7	0.3	Performance	Skip the check for a second copy while no app starts
+158	done	4	0.5	0.9	0.2	Clarity	Show key shortcuts in one help popover
+159	done	4	1	0.6	0.4	Clarity	Explain the noise number: what 20 dB and 40 dB mean
+160	dropped	3	1	0.7	0.3	Clarity	Short sound or blink of the icon after the global shortcut (the icon already changes shape at once)
+161	next	3	1	0.7	0.4	Controls	Choose your own key for the global shortcut
+162	next	3	1	0.7	0.4	Controls	Global key that starts and stops a mic preview
+163	dropped	3	1	0.7	0.3	Test Mic	Remove the test recording by itself after one day (Crisp never deletes recordings by itself)
+164	next	3	1	0.7	0.4	Test Mic	Loop a short part while you switch between takes
+165	done	3	1	0.7	0.4	Settings	Reset only the noise settings of the current microphone
+166	done	3	1	0.7	0.3	Settings	Show which microphones have their own noise settings
+167	next	3	1	0.6	0.4	Setup	Update button in Settings when the project is newer
+168	done	3	1	0.8	0.3	Support	Automatic test of the shortcut and the player, now checked by hand
+169	done	3	1	0.7	0.4	Privacy	Export without file paths, so a settings file can be shared
+170	done	8	2	0.8	2	Calls	Live test: break the noise engine in a call with test cables and measure the silence
+171	done	7	2	0.8	2	Calls	Keep sound during the short gap when a healthy engine is replaced
+172	done	8	1	0.8	1	Clarity	Say how long sound has been uncleaned, if longer than a minute
+173	done	6	1	0.8	1	Calls	Sound also passes while an accent model loads
+174	done	5	1	0.8	1	Test Mic	Keep the finished take when you cancel a retest
+175	next	6	1	0.7	1	Test Mic	Show the noise number of both takes when you change settings
+176	next	5	1	0.7	1	Recordings	Old review pages get the new keys and the saved position on demand
+177	done	5	1	0.8	1	Recordings	Show the review keys in the page itself
+178	done	4	1	0.8	1	Recordings	Speed keys in the review page
+179	done	5	1	0.7	1	Recordings	Previous and next turn keys in the review page
+180	done	5	1	0.6	1	Recordings	List the three largest recordings beside the space used
+181	done	4	1	0.8	1	Recordings	bin/crisp list --json for scripts
+182	done	4	1	0.8	1	Recordings	bin/crisp play finds a recording by title words
+183	next	5	1	0.6	1	Recordings	Cancel button during sync
+184	done	4	1	0.7	1	Recordings	Hide the newest recording line when it is older than a week
+185	done	6	1	0.8	1	Support	doctor says whether the running app is the installed one
+186	done	6	1	0.7	1	Support	doctor runs the app self test and prints one line per route
+187	dropped	5	1	0.8	1	Support	install-app shows what is new since the installed version (install-app names the changed files since round 9)
+188	done	5	1	0.6	1	Support	install-app waits for the end of a call with --wait
+189	done	5	1	0.8	1	Support	crisp-test prints the changed time of slow checks against the last run
+190	dropped	5	1	0.6	1	Performance	Read the recordings folder only when it changes, not every five seconds (idle CPU is 0.2 %, no gain)
+191	dropped	5	1	0.6	1	Performance	Slower app timer while nothing runs, because events report changes (idle CPU is 0.2 %, no gain)
+192	done	4	1	0.8	1	Performance	Look for the menu bar button once, not at every check
+193	done	6	1	0.6	1	Design	Smaller error area when the text has one line
+194	next	5	1	0.7	1	Design	Same height of the panel while a call starts and ends
+195	done	4	1	0.8	1	Access	Read the shortcut list as key and action pairs in VoiceOver
+196	done	5	1	0.6	1	Clarity	Orange status text, not grey, while sound is uncleaned
+197	next	4	1	0.7	1	Privacy	Show and clear the saved positions of review pages
+198	done	6	1	0.8	1	Calls	Live test of the fallback on the speaker side too
+199	dropped	6	2	0.7	1.5	Calls	Start pass-through in the half second while a dead engine restarts (pass-through needs as long as the engine restart)
+200	dropped	5	1	0.8	1	Performance	Measure the silent gap in every full test and warn when it grows (the 1 s limit in the live test covers it)
+201	done	7	1	0.7	1	Clarity	Mark a call with dropouts in orange in the call list
+202	done	6	1	0.7	1	Calls	Show in the call list how long a call was not cleaned
+203	done	5	1	0.8	0.8	Clarity	Open the call list from the Last call line in the panel
+204	done	5	0.5	0.8	0.5	Clarity	Say Trying again, not Couldn’t start audio, for the first moment of a fallback
+205	done	4	1	0.8	0.8	Privacy	Switch to keep no call list at all
+206	next	6	1	0.6	1.5	Calls	Hint for Auto Volume when several calls in a row were too quiet
+207	done	4	1	0.7	0.8	Support	doctor prints the last call and its dropouts
+208	next	5	1	0.6	1	Calls	Suggest a wired microphone when Bluetooth calls show many dropouts
+209	done	3	1	0.8	0.5	Support	Test that quitting in a call still writes the call to the list
+210	dropped	4	0.5	0.8	0.5	Test Mic	Say Kept the earlier test after a cancelled second test (the take and its number are visible)
+211	done	4	1	0.7	0.8	Recordings	Scroll to the turn that plays after a jump with [ or ]
+212	done	3	1	0.7	0.5	Recordings	bin/crisp play shows a short list when several titles match
+213	done	3	1	0.7	0.5	Recordings	bin/crisp show and process accept title words too
+214	done	3	1	0.7	0.8	Recordings	Remember the playback speed between reviews
+215	dropped	4	0.5	0.8	0.5	Access	Read the state of the card before the device name in VoiceOver (the card already reads in this order)
+216	next	4	1	0.7	0.8	Design	Spectrum colours for Increase Contrast
+217	next	5	1	0.6	1	Performance	Slower spectrum updates on battery, not only in Low Power Mode
+218	done	3	1	0.7	0.8	Settings	Say which settings an import changed
+219	next	4	1	0.6	0.8	Setup	Name the call app in the hint and show where its microphone menu is
+220	next	5	1	0.6	1.5	Calls	Restart an engine whose dropouts rise steadily
+221	done	3	1	0.7	0.8	Support	Diagnostics say how often an engine restarted since the app started
+222	dropped	3	1	0.8	0.5	Support	install-app says that rounds of changes wait, with the list of new files (install-app names the changed files since round 9)
+223	done	3	1	0.6	0.8	Recordings	Print view of a review without player and controls
+224	next	4	1	0.6	1	Test Mic	Choose the length of a test: 4, 8 or 15 seconds
+225	done	3	0.5	0.8	0.4	Clarity	Tooltip with the full title on the newest recording line
+226	done	6	2	0.8	0.5	Support	Automatic test of install-app: call on pass-through, call that starts during the copy, --wait
+227	done	5	1	0.8	0.3	Calls	Copy one line of the call list, to paste in a message to support
+228	done	4	1	0.8	0.3	Support	doctor shows how much of the last call was not cleaned and why
+229	done	5	1	0.7	0.5	Calls	Name the reason beside not cleaned: engine, model load or switch by hand
+230	done	6	1	0.7	0.4	Calls	Show the time since a call started in the tooltip of the menu bar icon
+231	done	4	1	0.8	0.3	Support	install-app --wait says how long the call has run
+232	done	5	1	0.7	0.4	Support	install-app checks free disk space before the build
+233	done	4	2	0.6	0.5	Support	install-app runs the app self test on the new copy before it replaces the old one
+234	done	3	1	0.8	0.3	Support	install-app --list shows the earlier copies with their dates
+235	done	5	1	0.7	0.5	Settings	Undo for Reset to Recommended for ten seconds
+236	dropped	4	1	0.7	0.4	Settings	Mark settings that differ from the recommended value (the Reset button already shows it)
+237	done	4	1	0.6	0.4	Settings	Reset buttons only when something differs (was already there)
+238	done	5	1	0.6	0.5	Settings	Open Settings on the tab used last (was already there)
+239	done	3	1	0.8	0.3	Access	VoiceOver says rough call for orange lines in the call list
+240	done	3	1	0.7	0.3	Access	VoiceOver reads minus dB as decibels less noise
+241	dropped	4	0.5	0.8	0.2	Design	Short words for Full, Balanced and Light on the noise slider ticks (the word is already beside the slider)
+242	dropped	4	0.5	0.8	0.3	Design	Same date style in the call list, tests and recordings (only the call list shows dates in the app)
+243	done	3	1	0.7	0.4	Recordings	Escape closes the search in the review page and keeps the position
+244	done	4	1	0.7	0.4	Recordings	Skip long silences while a review plays
+245	next	3	1	0.7	0.4	Recordings	Copy a link to one turn of a review
+246	done	3	1	0.7	0.3	Recordings	Show the time left at the chosen speed
+247	next	3	1	0.6	0.5	Recordings	Mark turns with a star and list them on top
+248	done	4	1	0.7	0.4	Command line	bin/crisp calls prints the last five calls, with --json
+249	done	3	1	0.8	0.3	Command line	bin/crisp suggests the nearest command after a typing error
+250	done	3	1	0.7	0.4	Command line	Shell completion for commands and titles
+251	dropped	3	0.5	0.8	0.2	Command line	No colour in output when NO_COLOR is set (no output uses colour)
+252	next	5	2	0.5	1	Performance	Test both engines at the same time under full CPU load
+253	next	5	1	0.6	0.8	Performance	Memory limit check for the app and engines in the one-hour soak test
+254	done	4	2	0.5	1	Performance	Test of ten fast microphone changes in one call
+255	done	4	1	0.7	0.5	Performance	Report the slowest engine block of a call in diagnostics
+256	next	5	2	0.4	1	Calls	Keep sound through a change of sample rate on the real device, with a test
+257	next	6	1	0.5	0.6	Calls	Warn when macOS voice isolation runs on top of Crisp
+258	next	5	1	0.5	0.5	Calls	Say when the call app has muted its own microphone
+259	next	4	1	0.6	0.5	Test Mic	Compare a new test with the last call, in dB
+260	dropped	3	1	0.6	0.4	Test Mic	Save both takes as sound files from a menu (Show test files already opens both sound files in Finder)
+261	next	4	1	0.6	0.5	Test Mic	Say which background sound was found: fan, keys or voices
+262	done	3	1	0.7	0.4	Support	Note in the log when macOS restarts its sound service
+263	dropped	7	1	0.8	0.8	Calls	install-app sees the end of a call when auto-detect is off too (with auto-detect off the engine always runs, so no script can see the end of a call)
+264	done	5	1	0.7	0.5	Calls	Show the reason for not cleaned in the card during the call, not only after it
+265	done	5	1	0.7	0.5	Calls	Say which device was unplugged, by name
+266	done	4	1	0.7	0.4	Calls	Offer the last used device first in the menu after an unplug
+267	done	4	1	0.7	0.4	Calls	Show in the call list which microphone was used
+268	done	4	1	0.6	0.5	Settings	List the devices with their own noise settings, with a way to forget one
+269	done	3	1	0.8	0.3	Settings	Undo after an import of settings
+270	done	3	1	0.7	0.4	Settings	Say in the card when this device has its own noise strength
+271	done	4	1	0.6	0.4	Settings	Backend choice without the word backend
+272	done	4	1	0.7	0.5	Recordings	Show how much time Skip pauses saves
+273	dropped	3	1	0.7	0.4	Recordings	Mark pauses on the time bar (the speaker lanes already show them)
+274	next	3	1	0.6	0.4	Recordings	Skip pauses uses measured sound, not only the transcript
+275	done	3	0.5	0.8	0.2	Recordings	Speed button goes back with Shift-click
+276	done	4	1	0.7	0.4	Recordings	Warn in the page when the sound file was moved or deleted
+277	done	3	1	0.8	0.3	Command line	bin/crisp list accepts title words as a filter
+278	done	3	1	0.8	0.3	Command line	bin/crisp help COMMAND shows one command
+279	done	3	1	0.7	0.4	Command line	doctor says how much space recordings use
+280	done	3	1	0.7	0.3	Command line	doctor names the login item and where it points
+281	done	4	1	0.7	0.5	Support	install-app says in one line what changed since the installed copy
+282	next	4	1	0.6	0.5	Support	crisp-test runs only checks that the changed files can break
+283	done	3	1	0.8	0.4	Support	Test for the undo of Reset and for hidden hints in the app controller
+284	done	3	1	0.7	0.4	Access	Announce the end of a test recording in VoiceOver
+285	done	3	1	0.6	0.4	Access	Larger click area for the small x beside a hint
+286	done	4	1	0.6	0.6	Performance	Measure how long the panel needs to open, with a limit
+287	next	4	1	0.6	0.5	Performance	Measure the first sound of a call after a night of sleep
+288	done	5	1	0.7	0.5	Calls	Warn in the call list when the slowest engine block came close to the limit
+289	done	5	1	0.7	0.5	Calls	Show the call list line of the running call, not only finished calls
+290	done	4	1	0.7	0.4	Calls	Say Connected again for a moment when an unplugged device returns
+291	done	4	1	0.6	0.4	Calls	Keep the last ten calls when the list is opened from the panel
+292	dropped	4	1	0.7	0.5	Calls	Compare microphones in the call list by noise removed (more noise removed can also mean a noisier microphone, so the numbers mislead)
+293	done	4	1	0.7	0.4	Settings	Say how many settings an import changed
+294	done	3	1	0.7	0.3	Settings	Light, Balanced and Full as buttons beside the slider
+295	done	3	1	0.7	0.4	Settings	One line that says which settings apply to all devices
+296	done	3	1	0.7	0.4	Settings	Open the matching settings tab from Light cleaning in the card
+297	done	4	1	0.6	0.5	Test Mic	Test Mic says when the test used less than full cleaning
+298	dropped	3	1	0.7	0.4	Test Mic	Space bar switches between both takes (⌘O and ⌘P already switch at the same moment, and Space presses the focused button)
+299	done	3	1	0.7	0.4	Recordings	Show the title of the recording in the browser tab while it plays
+300	done	3	1	0.7	0.4	Recordings	Copy one turn with its time from the review page
+301	done	3	1	0.7	0.3	Recordings	Digits 0 to 9 jump to tenths of the recording
+302	done	3	1	0.6	0.4	Recordings	Slash key goes to the search field
+303	done	3	1	0.6	0.4	Recordings	Arrow keys go through search results
+304	done	3	1	0.7	0.3	Command line	bin/crisp list shows the newest recordings last ten first, with --all
+305	next	3	1	0.4	0.4	Command line	bin/crisp how opens the notes tab with --open
+306	done	3	1	0.6	0.4	Command line	doctor ends with one line: ready for a call, or what to do first
+307	next	5	1	0.4	0.5	Support	Test that a call survives a restart of the macOS sound service, on request only
+308	done	4	1	0.7	0.4	Support	crisp-test names leftovers in the home folder after a run
+309	dropped	4	1	0.6	0.4	Support	Old test takes and logs in artifacts are removed after ten runs (each run replaces the logs of the last one; no takes stay)
+310	done	4	1	0.6	0.5	Performance	Limit for the slowest engine block in the live test
+311	next	4	1	0.3	0.5	Performance	Count wakeups of the idle app in the harness, with a limit
+312	next	3	1	0.6	0.4	Access	Dynamic Type sizes in the settings captions
+313	next	5	1	0.4	0.5	Calls	Warn before a call when another app uses most of the processor
+314	done	5	1	0.6	0.5	Calls	Say in the call list that the microphone changed during the call
+315	done	4	1	0.7	0.4	Calls	Copy the whole call list, not only one line
+316	done	4	1	0.6	0.4	Calls	Say in the call list how long the microphone was silent
+317	next	4	1	0.7	0.6	Calls	bin/crisp calls shows the call that goes on now
+318	done	4	1	0.6	0.4	Calls	Offer the built-in microphone with one click while the chosen one is unplugged
+319	dropped	4	1	0.7	0.4	Settings	Name the settings that an import would change before it changes them (the import names the changes and Undo Import takes them back)
+320	done	3	1	0.7	0.3	Settings	Keep the slider in place when the preset names change weight
+321	done	3	1	0.6	0.4	Settings	Copy the noise settings of one device to another
+322	dropped	3	1	0.4	0.3	Settings	Forget devices that you did not use for a year
+323	next	4	1	0.6	0.5	Test Mic	Play the same second of both takes one after the other
+324	done	3	1	0.7	0.4	Test Mic	Say the microphone name in the test result
+325	done	3	1	0.7	0.3	Recordings	List of all keys in the review page behind the question mark key
+326	done	3	1	0.6	0.4	Recordings	Number of hits for each speaker while you search
+327	next	3	1	0.6	0.4	Recordings	Copy several turns that you select, with their times
+328	dropped	3	1	0.6	0.4	Recordings	Keep the search words when you go from the notes tab back to the transcript (the search words already stay when you change the tab)
+329	done	3	1	0.7	0.4	Command line	bin/crisp doctor --json for scripts
+330	done	3	1	0.6	0.3	Command line	bin/crisp doctor exit code 1 when a call cannot start
+331	dropped	3	1	0.6	0.4	Command line	Newest recording marked in bin/crisp list (the newest recording is always the last line)
+332	done	4	1	0.7	0.4	Support	crisp-test keeps the slowest engine frame of each run, to see a trend
+333	done	4	1	0.6	0.4	Support	install-app shows the test result of the code that it installs
+334	done	3	1	0.6	0.4	Support	install-app says when the project has code that never passed crisp-test
+335	done	4	1	0.6	0.4	Performance	No call list timer while the settings window is hidden
+336	done	3	1	0.6	0.4	Access	Announce the found turn to VoiceOver in the review page
+337	done	4	1	0.7	0.4	Calls	Go back to the chosen device by itself after Use Mac Mic, when it returns
+338	done	4	1	0.6	0.4	Calls	Say in the call list which two microphones were used in one call
+339	done	4	1	0.6	0.4	Calls	bin/crisp calls names the recording of a call
+340	done	4	1	0.6	0.5	Calls	Average noise and dropouts of the last ten calls in one line
+341	dropped	4	1	0.6	0.4	Calls	Tell when the microphone was silent for the whole start of a call (the card already says No sound after 8 seconds, also at the start)
+342	done	3	1	0.7	0.4	Settings	Export names the devices whose noise settings are in the file
+343	dropped	3	1	0.6	0.4	Settings	Double-click on the slider goes back to Full (the Full button is beside the slider)
+344	done	3	1	0.6	0.3	Settings	Settings window opens on the screen where the pointer is
+345	done	4	1	0.6	0.4	Test Mic	Say when the test voice was too quiet for a fair comparison
+346	done	3	1	0.6	0.4	Test Mic	Date of the last test in the card
+347	dropped	3	1	0.6	0.4	Recordings	Keys work on the notes tab too, with a visible player (already there: the player and its keys work on both tabs)
+348	done	3	1	0.6	0.4	Recordings	Search also marks hits in the speaker lanes
+349	done	3	1	0.6	0.4	Recordings	Go to the turn that plays now with one key
+350	done	3	1	0.6	0.3	Recordings	Copy button gives the cleaned or original text and says which
+351	done	3	1	0.6	0.4	Command line	Tab completion of recording titles for play and how
+352	done	3	1	0.6	0.3	Command line	bin/crisp list --largest adds the sum of all recordings
+353	done	3	1	0.6	0.3	Command line	bin/crisp calls --copy puts the list on the clipboard
+354	done	4	1	0.6	0.4	Support	crisp-test warns when the slowest frame doubles against the last runs
+355	done	4	1	0.6	0.4	Support	app-logic test builds its programs again only when sources changed
+356	done	3	1	0.6	0.4	Support	crisp-test shows the time that is left, from the last run
+357	next	4	1	0.6	0.4	Performance	Panel first layout under 50 ms (measured: 100 ms)
+358	next	4	1	0.5	0.4	Performance	Fewer context switches of the app while no call runs
+359	next	3	1	0.6	0.4	Access	VoiceOver label for the running call row with minutes only when they change
+360	done	3	1	0.6	0.4	Access	High contrast colours for the found turn in the review page
+361	next	3	1	0.6	0.4	Privacy	Show in Settings when the call list file was last written
+362	done	3	1	0.6	0.4	Setup	doctor says how to select Crisp in Meet, Zoom and Teams when both routes are ready
+363	next	3	1	0.6	0.4	Setup	Offer Launch at login once when another copy opens at login
+364	next	3	1	0.6	0.4	Clarity	Short text under the spectrum the first time the panel opens in a call
+365	dropped	3	1	0.6	0.4	Support	crisp-test shows how many programs it did not need to build (the test log is enough)
+366	done	4	1	0.9	0.2	Support	install-app says when the last test run did not hold all checks
+367	done	4	1	0.8	0.3	Command line	bin/crisp calls names all microphones, changes and silence, like the app
+368	done	4	1	0.8	0.2	Support	install-app says when the last test run is days old
+369	done	5	1	0.7	0.5	Test Mic	Show the last test again after a restart of Crisp
+370	done	5	1	0.7	0.5	Calls	Say in the device menu which device a stand-in replaces
+371	done	4	1	0.7	0.4	Calls	Go back to the own device only after it stays connected for two seconds
+372	dropped	4	1	0.7	0.4	Calls	Mark in the call list that a stand-in microphone was used
+373	done	5	1	0.6	0.5	Test Mic	Live hint while you record: louder, good, too loud
+374	done	4	1	0.7	0.5	Calls	Show dropouts for each hour from one hour on, so long and short calls compare fairly
+375	done	3	1	0.7	0.4	Command line	bin/crisp calls --rough shows only calls with trouble
+376	done	3	1	0.7	0.4	Command line	bin/crisp doctor names the microphone that a stand-in waits for
+377	done	3	1	0.7	0.4	Recordings	Follow the turn that plays with the page, until you scroll
+378	done	3	1	0.6	0.4	Recordings	Previous and next hit buttons for the search on touch screens
+379	done	3	1	0.7	0.4	Recordings	Copy only the turns that the search or the speaker filter shows
+380	done	3	1	0.6	0.4	Access	Announce a new speed and a jump to VoiceOver in the review page
+381	done	3	1	0.7	0.5	Access	Check colour contrast of the review page in the tests
+382	done	4	1	0.6	0.5	Settings	Say beside Import what the undo time is
+383	done	3	1	0.6	0.3	Settings	Show the time of a call in its row when the call was yesterday or today in words
+384	next	3	1	0.7	0.5	Support	Test the panel in dark mode and high contrast for cut text
+385	dropped	3	1	0.7	0.4	Support	crisp-test ends early when a call starts, before the live checks
+386	next	3	1	0.7	0.5	Performance	Measure how long a microphone change takes in a call, with a limit
+387	done	3	1	0.6	0.5	Performance	Measure memory of the app after 40 openings of the panel, with a limit in the tests
+388	done	3	1	0.6	0.3	Command line	Tab completion for title words of list and search options
+389	done	3	1	0.6	0.4	Privacy	bin/crisp calls --nameless leaves out app and device names, for a public report
+390	done	3	1	0.6	0.4	Clarity	Say in Test Mic that the result has no effect on a running call
+391	done	4	2	0.8	0.3	Support	bin/crisp doctor warns when less than 5 GB is free
+392	done	4	1	0.8	0.3	Settings	Device names survive a restart, also when the device is not connected
+393	done	5	2	0.7	0.4	Calls	Notification when a device is unplugged in a call (off until you turn it on)
+394	done	4	1	0.8	0.2	Test Mic	Short live hint that fits in the panel at its normal width
+395	done	4	1	0.7	0.4	Calls	A click on a trouble notification opens the panel
+396	done	4	1	0.6	0.3	Calls	Say in Settings when macOS blocks notifications of Crisp, with a button to its settings
+397	done	4	1	0.6	0.4	Test Mic	Say when the recording is too loud and distorts
+398	done	3	1	0.7	0.3	Settings	Undo after Forget of device settings
+399	done	3	1	0.7	0.3	Command line	bin/crisp calls --since for the calls of a day or a week
+400	dropped	3	1	0.6	0.3	Recordings	Copy These Turns says how many turns it copied (it already did)
+401	done	3	1	0.6	0.4	Recordings	Button to go back to the turn that plays after you scroll away
+402	done	3	1	0.7	0.3	Support	Test that the short texts of Test Mic and the call state fit in the panel
+403	done	3	1	0.5	0.3	Settings	Send a test notification when you turn notifications on
+404	done	3	1	0.6	0.3	Command line	bin/crisp doctor names what uses most space when the disk is nearly full
+405	done	4	2	0.7	0.2	Calls	Notifications also show while a Crisp window is in front
+406	done	4	2	0.7	0.3	Calls	No lost notification when you answer the macOS permission question late
+407	done	4	1	0.6	0.3	Calls	Notification says when the trouble of a call is over
+408	done	3	1	0.6	0.3	Support	bin/crisp doctor says when notifications are on but macOS blocks them
+409	done	3	1	0.6	0.3	Command line	bin/crisp list --since, with the same words as calls
+410	done	3	1	0.6	0.3	Recordings	Playing turn button says how far away the turn is, up or down
+411	done	3	1	0.5	0.3	Test Mic	Finished test says when the voice was too loud at times
+412	dropped	3	1	0.6	0.3	Settings	Copy settings of all devices for a support message (Copy Diagnostics already does)
+413	next	3	1	0.5	0.4	Support	Test the panel texts with the longest device names that macOS allows
+414	done	6	2	0.6	0.8	Performance	Find why the live noise engine got slower (macOS lowers the clock between blocks: up to 3.5 ms of 10 is normal on a quiet Mac)
+415	done	4	1	0.8	0.2	Calls	A newer notification takes the place of the old one of the same side
+416	done	3	1	0.8	0.2	Recordings	bin/crisp list names the command that tries a failed review again
+417	done	3	1	0.9	0.2	Support	No false alarm about engine speed on a quiet Mac
+418	done	6	2	0.4	0.8	Performance	Catch the rare standstill of the engine (seen once in about 10 test runs): log when a loop round takes more than 25 ms
+419	done	4	1	0.6	0.4	Calls	Mark recorded calls in the call list of Settings, with a click to the review
+420	done	3	1	0.6	0.3	Command line	bin/crisp play and how accept the ID that calls shows, also shortened
+421	done	3	1	0.6	0.3	Settings	Sample button shows a stop symbol while it plays
+422	done	3	1	0.5	0.3	Calls	No sample playback into a running call without a warning
+423	done	6	3	0.9	0.5	Engine	When the engine dies in a call, your unprocessed voice passes at once until the new engine is ready
+424	done	6	2	0.8	0.4	Engine	Find the audio devices with fewer questions to macOS, so the engine starts sooner after a device change
+425	done	2	1	0.9	0.1	Tests	The test report names a failed test of a long list
+426	done	6	1	0.7	0.7	Engine	Load the noise model while the engine looks for its devices (measured: model 0.3 s of 0.75 s)
+427	done	2	1	0.9	0.2	Calls	A loading voice model is shown as loading, not as an engine problem, and sends no notification
+428	next	3	1	0.7	0.3	Command line	process, clean, ingest and unlock accept a short ID too
+429	next	5	1	0.5	0.4	Calls	Count engine pauses in the call list, beside the dropouts
+430	next	6	1	0.4	1	Engine	Keep the noise model unpacked on disk, so the engine starts sooner
+431	next	4	1	0.6	0.4	Calls	Show how long the voice model still needs, from its last load
